@@ -14,19 +14,15 @@ const PRESETS = {
 class ChessAgentApp {
   constructor() {
     this.chess = new Chess();
-    this.playerSide = 'all'; // 'w' | 'b' | 'all'
+    this.playerSide = 'w'; // 'w' | 'b' | 'all'
     this.orientation = 'w';
     this.presetKey = 'balanced';
-    this.multiPV = 3;
-    this.sparringEnabled = false;
-    this.sparringSkill = 6;
+    this.multiPV = 1;
 
     this.lastMove = null;
     this.latestAnalysis = null;
-    this.botThinking = false;
 
     this.analyzer = new StockfishClient('engine/stockfish-19-lite-single.js');
-    this.sparringBot = null;
 
     this._cacheElements();
     this._initComponents();
@@ -41,10 +37,10 @@ class ChessAgentApp {
       enginePillText: document.getElementById('engine-status-text'),
       openPipBtn: document.getElementById('btn-open-pip'),
 
-      tabBoardBtn: document.getElementById('tab-btn-board'),
       tabCaptureBtn: document.getElementById('tab-btn-capture'),
-      paneBoard: document.getElementById('pane-board'),
+      tabBoardBtn: document.getElementById('tab-btn-board'),
       paneCapture: document.getElementById('pane-capture'),
+      paneBoard: document.getElementById('pane-board'),
 
       mainEvalBar: document.getElementById('main-eval-bar'),
       mainEvalFill: document.getElementById('main-eval-fill'),
@@ -74,10 +70,6 @@ class ChessAgentApp {
       sideSelect: document.getElementById('select-side'),
       presetSelect: document.getElementById('select-preset'),
       multipvSelect: document.getElementById('select-multipv'),
-
-      sparringChk: document.getElementById('chk-sparring'),
-      sparringRange: document.getElementById('range-sparring-skill'),
-      sparringLabel: document.getElementById('sparring-skill-label'),
 
       fenInput: document.getElementById('input-fen'),
       loadFenBtn: document.getElementById('btn-load-fen'),
@@ -142,7 +134,7 @@ class ChessAgentApp {
   _bootEngine() {
     this._setEnginePill('loading', 'Carregando Stockfish 19 WASM...');
     this.analyzer.init().catch((err) => {
-      this._setEnginePill('error', 'Falha no Web Worker (use HTTP/GitHub Pages)');
+      this._setEnginePill('error', 'Falha no Web Worker (use HTTPS/GitHub Pages)');
       console.error(err);
     });
   }
@@ -151,22 +143,22 @@ class ChessAgentApp {
     this.el.openPipBtn.addEventListener('click', async () => {
       if (this.floatingWin.isOpen()) {
         this.floatingWin.close();
-        this.el.openPipBtn.textContent = '🪟 Abrir Abinha Flutuante';
+        this.el.openPipBtn.textContent = '🪟 Abrir Janelinha Flutuante';
         return;
       }
       try {
         await this.floatingWin.open(() => {
-          this.el.openPipBtn.textContent = '🪟 Abrir Abinha Flutuante';
+          this.el.openPipBtn.textContent = '🪟 Abrir Janelinha Flutuante';
         });
-        this.el.openPipBtn.textContent = '✖ Fechar Abinha Flutuante';
+        this.el.openPipBtn.textContent = '✖ Fechar Janelinha Flutuante';
         this._renderRecommendation();
       } catch (err) {
-        alert(err.message || 'Não foi possível abrir a abinha flutuante.');
+        alert(err.message || 'Não foi possível abrir a janelinha flutuante.');
       }
     });
 
-    this.el.tabBoardBtn.addEventListener('click', () => this._switchTab('board'));
     this.el.tabCaptureBtn.addEventListener('click', () => this._switchTab('capture'));
+    this.el.tabBoardBtn.addEventListener('click', () => this._switchTab('board'));
 
     this.el.undoBtn.addEventListener('click', () => this.undoMove());
     this.el.flipBtn.addEventListener('click', () => this.flipBoard());
@@ -195,7 +187,6 @@ class ChessAgentApp {
         if (this.vision.isCapturing()) this.vision.syncBaseline();
       }
       this._refreshAll();
-      this._maybeTriggerSparringBot();
     });
 
     this.el.presetSelect.addEventListener('change', (e) => {
@@ -204,34 +195,8 @@ class ChessAgentApp {
     });
 
     this.el.multipvSelect.addEventListener('change', (e) => {
-      this.multiPV = Number(e.target.value) || 3;
+      this.multiPV = Number(e.target.value) || 1;
       this._triggerAnalysis();
-    });
-
-    this.el.sparringChk.addEventListener('change', (e) => {
-      this.sparringEnabled = e.target.checked;
-      if (this.sparringEnabled) {
-        if (this.playerSide === 'all') {
-          this.playerSide = this.orientation;
-          this.el.sideSelect.value = this.playerSide;
-        }
-        this._ensureSparringBot();
-        this._maybeTriggerSparringBot();
-      } else {
-        this.botThinking = false;
-        if (this.sparringBot) {
-          this.sparringBot.stop();
-        }
-      }
-    });
-
-    this.el.sparringRange.addEventListener('input', (e) => {
-      this.sparringSkill = Number(e.target.value);
-      const approxElo = Math.round(800 + this.sparringSkill * 110);
-      this.el.sparringLabel.textContent = `Nível ${this.sparringSkill}/20 (~${approxElo} Elo)`;
-      if (this.sparringBot) {
-        this.sparringBot.setSkillLevel(this.sparringSkill);
-      }
     });
 
     this.el.startCaptureBtn.addEventListener('click', async () => {
@@ -267,11 +232,11 @@ class ChessAgentApp {
   }
 
   _switchTab(tab) {
-    const isBoard = tab === 'board';
-    this.el.tabBoardBtn.classList.toggle('active', isBoard);
-    this.el.tabCaptureBtn.classList.toggle('active', !isBoard);
-    this.el.paneBoard.classList.toggle('hidden', !isBoard);
-    this.el.paneCapture.classList.toggle('hidden', isBoard);
+    const isCapture = tab === 'capture';
+    this.el.tabCaptureBtn.classList.toggle('active', isCapture);
+    this.el.tabBoardBtn.classList.toggle('active', !isCapture);
+    this.el.paneCapture.classList.toggle('hidden', !isCapture);
+    this.el.paneBoard.classList.toggle('hidden', isCapture);
   }
 
   _updateCaptureUiState(active) {
@@ -293,43 +258,7 @@ class ChessAgentApp {
     this.el.enginePillText.textContent = text;
   }
 
-  _ensureSparringBot() {
-    if (this.sparringBot) return this.sparringBot;
-    this.sparringBot = new StockfishClient('engine/stockfish-19-lite-single.js');
-    this.sparringBot.onReady = () => {
-      this.sparringBot.setSkillLevel(this.sparringSkill);
-    };
-    this.sparringBot.onBestMove = (snap) => {
-      this.botThinking = false;
-      if (!this.sparringEnabled || !snap.bestMove) return;
-      if (snap.fen !== this.chess.fen()) return;
-      const moveObj = this._uciToMoveObj(snap.bestMove);
-      if (moveObj) {
-        this._applyMove(moveObj, { fromBot: true });
-      }
-    };
-    this.sparringBot.init();
-    return this.sparringBot;
-  }
-
-  _maybeTriggerSparringBot() {
-    if (!this.sparringEnabled || this.chess.isGameOver()) return;
-    const botColor = this.playerSide === 'w' ? 'b' : this.playerSide === 'b' ? 'w' : null;
-    if (!botColor || this.chess.turn() !== botColor || this.botThinking) return;
-
-    this.botThinking = true;
-    this._ensureSparringBot();
-    this.sparringBot.setSkillLevel(this.sparringSkill);
-    setTimeout(() => {
-      if (!this.sparringEnabled || this.chess.isGameOver() || this.chess.turn() !== botColor) {
-        this.botThinking = false;
-        return;
-      }
-      this.sparringBot.analyze(this.chess.fen(), { movetime: 420, depth: 12, multiPV: 1 });
-    }, 280);
-  }
-
-  _applyMove(moveObj, { fromBot = false } = {}) {
+  _applyMove(moveObj) {
     let result = null;
     try {
       result = this.chess.move(moveObj);
@@ -343,10 +272,6 @@ class ChessAgentApp {
     this.boardUI.clearSelection();
     this._refreshAll();
     this._triggerAnalysis();
-
-    if (!fromBot) {
-      this._maybeTriggerSparringBot();
-    }
     return result;
   }
 
@@ -379,14 +304,12 @@ class ChessAgentApp {
     this.chess.reset();
     this.lastMove = null;
     this.latestAnalysis = null;
-    this.botThinking = false;
     this.boardUI.clearSelection();
     if (this.vision.isCapturing()) {
       this.vision.syncBaseline();
     }
     this._refreshAll();
     this._triggerAnalysis();
-    this._maybeTriggerSparringBot();
   }
 
   _loadFenOrPgn() {
@@ -423,7 +346,6 @@ class ChessAgentApp {
     }
     this._refreshAll();
     this._triggerAnalysis();
-    this._maybeTriggerSparringBot();
   }
 
   _triggerAnalysis() {
@@ -469,28 +391,28 @@ class ChessAgentApp {
 
     if (primaryLine && primaryLine.sideMate !== null) {
       if (primaryLine.sideMate > 0) {
-        reasons.push(`Mate forçado mais rápido em ${primaryLine.sideMate} lance${primaryLine.sideMate > 1 ? 's' : ''}!`);
+        reasons.push(`Mate em ${primaryLine.sideMate} lance${primaryLine.sideMate > 1 ? 's' : ''}!`);
       } else {
-        reasons.push(`Evita mate imediato (mate adversário em ${Math.abs(primaryLine.sideMate)})`);
+        reasons.push(`Defesa contra mate em ${Math.abs(primaryLine.sideMate)}`);
       }
     }
 
     if (clone.isCheckmate()) {
       reasons.push('Xeque-mate imediato!');
     } else if (clone.inCheck()) {
-      reasons.push('Aplica xeque');
+      reasons.push('Xeque');
     }
 
     if (played.captured) {
-      reasons.push(`${pieceLabel} captura ${PIECE_NAMES_PT[played.captured] || 'peça'} em ${played.to}`);
+      reasons.push(`Captura ${PIECE_NAMES_PT[played.captured] || 'peça'} em ${played.to}`);
     } else if (played.flags.includes('k')) {
-      reasons.push('Roque pequeno (segurança do rei)');
+      reasons.push('Roque pequeno');
     } else if (played.flags.includes('q')) {
-      reasons.push('Roque grande (segurança do rei)');
+      reasons.push('Roque grande');
     } else if (played.promotion) {
-      reasons.push(`Promove peão para ${PIECE_NAMES_PT[played.promotion] || 'Dama'}`);
+      reasons.push(`Promove para ${PIECE_NAMES_PT[played.promotion] || 'Dama'}`);
     } else if (reasons.length === 0) {
-      reasons.push(`Mover ${pieceLabel.toLowerCase()} de ${played.from} para ${played.to}`);
+      reasons.push(`${pieceLabel} de ${played.from} para ${played.to}`);
     }
 
     return {
@@ -525,7 +447,7 @@ class ChessAgentApp {
   _renderMovesLog() {
     const history = this.chess.history();
     if (!history.length) {
-      this.el.movesLog.textContent = 'Partida na posição inicial. Mova no tabuleiro ou inicie a captura de tela.';
+      this.el.movesLog.textContent = 'Posição inicial. Inicie a captura de tela ou mova no tabuleiro manual.';
       return;
     }
 
@@ -553,7 +475,7 @@ class ChessAgentApp {
         turnText = 'Empate / Fim de jogo';
       }
     } else if (this.playerSide !== 'all') {
-      turnText = isYourTurn ? 'SUA VEZ — Jogue agora!' : 'Aguardando adversário...';
+      turnText = isYourTurn ? 'SUA VEZ — Jogue!' : 'Vez do adversário';
     }
 
     this.el.heroTurnBadge.textContent = turnText;
@@ -585,8 +507,6 @@ class ChessAgentApp {
         isMate: this.chess.isCheckmate(),
         whitePercent: whitePct,
         reason: turnText,
-        depth: null,
-        altText: '',
       });
       return;
     }
@@ -620,7 +540,7 @@ class ChessAgentApp {
 
     this.el.heroSan.textContent = desc.san;
     this.el.heroUci.textContent = desc.arrowsText;
-    this.el.heroReason.textContent = desc.reason || 'Calculando melhor continuação...';
+    this.el.heroReason.textContent = desc.reason || 'Calculando melhor jogada...';
     this.el.heroScoreBadge.textContent = evalText;
     this.el.heroScoreBadge.classList.toggle('mate', isMate);
 
@@ -653,11 +573,6 @@ class ChessAgentApp {
       this.el.pvList.appendChild(item);
     }
 
-    const altMoves = lines.slice(1, 3).map((l) => {
-      const first = this._formatPvLineSan(l.pv, 1);
-      return `${first} (${formatEvalLabel(l.whiteCp, l.whiteMate)})`;
-    }).join(' • ');
-
     this.floatingWin.update({
       chess: this.chess,
       lastMove: this.lastMove,
@@ -671,8 +586,6 @@ class ChessAgentApp {
       isMate,
       whitePercent: whitePct,
       reason: desc.reason || 'Calculando...',
-      depth: primary ? primary.depth : null,
-      altText: altMoves,
     });
   }
 }

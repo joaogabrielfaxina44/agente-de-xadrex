@@ -1,8 +1,8 @@
 import { BoardUI } from './board-ui.js';
 
 /**
- * Gerencia a "abinha flutuante" (sempre por cima) usando Document Picture-in-Picture API,
- * com fallback automático para janela popup compacta se o navegador não suportar PiP.
+ * Gerencia a janelinha flutuante minimalista (sempre por cima) usando Document Picture-in-Picture API,
+ * exibindo apenas a jogada recomendada para a tela capturada.
  */
 export class FloatingAssistantWindow {
   constructor({ onUndo, onFlip, onReset }) {
@@ -34,21 +34,20 @@ export class FloatingAssistantWindow {
     let win = null;
     if (this.isSupportedNative()) {
       win = await window.documentPictureInPicture.requestWindow({
-        width: 340,
-        height: 485,
+        width: 280,
+        height: 390,
       });
     } else {
-      win = window.open('', 'agente_xadrez_pip', 'popup=yes,width=355,height=505,resizable=yes');
+      win = window.open('', 'agente_xadrez_pip', 'popup=yes,width=295,height=410,resizable=yes');
       if (!win) {
-        throw new Error('Permita popups no navegador para abrir a abinha flutuante.');
+        throw new Error('Permita popups no navegador para abrir a janelinha flutuante.');
       }
     }
 
     this.pipWin = win;
     const doc = win.document;
-    doc.title = 'Agente de Xadrez — Melhor Lance';
+    doc.title = 'Melhor Jogada';
 
-    // Copia folhas de estilo da página principal
     for (const sheet of document.styleSheets) {
       try {
         if (sheet.href) {
@@ -63,7 +62,6 @@ export class FloatingAssistantWindow {
           doc.head.appendChild(style);
         }
       } catch {
-        // Fallback para stylesheets cross-origin
         if (sheet.href) {
           const link = doc.createElement('link');
           link.rel = 'stylesheet';
@@ -77,19 +75,16 @@ export class FloatingAssistantWindow {
     doc.body.innerHTML = `
       <div class="pip-shell">
         <div class="pip-header">
-          <strong style="font-size:0.86rem;">♟️ Agente de Xadrez</strong>
           <span class="turn-badge" id="pip-turn">Pronto</span>
+          <span class="score-badge" id="pip-score">0.00</span>
         </div>
 
         <div class="pip-move-card">
           <div>
             <div class="move-san" id="pip-san">--</div>
-            <div class="pip-subinfo" id="pip-reason">Aguardando análise...</div>
+            <div class="pip-subinfo" id="pip-reason">Aguardando...</div>
           </div>
-          <div style="text-align:right;">
-            <div class="score-badge" id="pip-score">0.00</div>
-            <div style="margin-top:4px;"><span class="move-uci" id="pip-uci">-- → --</span></div>
-          </div>
+          <span class="move-uci" id="pip-uci">-- → --</span>
         </div>
 
         <div class="pip-board-box">
@@ -99,15 +94,10 @@ export class FloatingAssistantWindow {
           <div id="pip-board" style="flex:1;"></div>
         </div>
 
-        <div class="pip-subinfo" id="pip-meta">
-          <span id="pip-depth">Prof. --</span>
-          <span id="pip-alt"></span>
-        </div>
-
         <div class="pip-actions">
-          <button type="button" class="btn btn-sm" id="pip-undo">↩ Desfazer</button>
-          <button type="button" class="btn btn-sm" id="pip-flip">⇅ Girar</button>
-          <button type="button" class="btn btn-sm btn-danger" id="pip-reset">⟲ Reiniciar</button>
+          <button type="button" class="btn btn-sm" id="pip-undo" title="Desfazer último lance">↩</button>
+          <button type="button" class="btn btn-sm" id="pip-flip" title="Inverter lado">⇅</button>
+          <button type="button" class="btn btn-sm btn-danger" id="pip-reset" title="Reiniciar partida">⟲</button>
         </div>
       </div>
     `;
@@ -121,8 +111,6 @@ export class FloatingAssistantWindow {
       evalBar: doc.getElementById('pip-eval-bar'),
       evalFill: doc.getElementById('pip-eval-fill'),
       board: doc.getElementById('pip-board'),
-      depth: doc.getElementById('pip-depth'),
-      alt: doc.getElementById('pip-alt'),
     };
 
     doc.getElementById('pip-undo').addEventListener('click', () => this.onUndo && this.onUndo());
@@ -168,8 +156,6 @@ export class FloatingAssistantWindow {
       isMate,
       whitePercent,
       reason,
-      depth,
-      altText,
     } = state;
 
     this.miniBoard.orientation = orientation;
@@ -183,8 +169,6 @@ export class FloatingAssistantWindow {
     this.els.score.textContent = evalText || '0.00';
     this.els.score.classList.toggle('mate', Boolean(isMate));
     this.els.reason.textContent = reason || '';
-    this.els.depth.textContent = depth ? `Prof. ${depth}` : 'Stockfish 19';
-    this.els.alt.textContent = altText || '';
 
     this.els.evalBar.classList.toggle('flipped', orientation === 'b');
     this.els.evalFill.style.height = `${whitePercent}%`;

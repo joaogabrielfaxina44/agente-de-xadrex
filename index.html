@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agente de Xadrez — Stockfish 19 Local (0 Tokens)</title>
+  <title>Agente de Xadrez — Monitor de Tela Local (0 Tokens)</title>
   <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
@@ -12,7 +12,7 @@
       <div class="brand-icon" aria-hidden="true">♟️</div>
       <div>
         <h1 class="brand-title">Agente de Xadrez</h1>
-        <p class="brand-sub">Stockfish 19 WASM • 100% local no navegador • 0 tokens • GitHub Pages</p>
+        <p class="brand-sub">Captura de tela contínua + janela flutuante • Stockfish 19 local • 0 tokens</p>
       </div>
     </div>
 
@@ -22,21 +22,48 @@
         <span id="engine-status-text">Inicializando motor...</span>
       </div>
       <button type="button" class="btn btn-primary" id="btn-open-pip">
-        🪟 Abrir Abinha Flutuante
+        🪟 Abrir Janelinha Flutuante
       </button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- Coluna Esquerda: Tabuleiro & Captura de Tela -->
+    <!-- Coluna Esquerda: Captura de Tela em Primeiro Plano -->
     <section class="card">
       <div class="tabs" role="tablist">
-        <button type="button" class="tab-btn active" id="tab-btn-board">♟️ Tabuleiro Sincronizado</button>
-        <button type="button" class="tab-btn" id="tab-btn-capture">📺 Capturar Tela / Aba do Bot</button>
+        <button type="button" class="tab-btn active" id="tab-btn-capture">📺 Captura de Tela (Principal)</button>
+        <button type="button" class="tab-btn" id="tab-btn-board">♟️ Tabuleiro / Ajuste Manual</button>
       </div>
 
-      <!-- Aba 1: Tabuleiro interativo -->
-      <div id="pane-board">
+      <!-- Aba 1 (Padrão): Captura de tela -->
+      <div id="pane-capture">
+        <div class="capture-box">
+          <div class="capture-placeholder" id="capture-placeholder">
+            <p><strong>1. Escolha a janela ou aba do jogo</strong></p>
+            <p>Clique em <em>Selecionar Janela / Aba</em>, escolha onde está o tabuleiro (ex.: Google Chrome) e marque os <strong>2 cantos</strong>. Depois abra a <strong>Janelinha Flutuante</strong> e jogue normalmente.</p>
+          </div>
+          <canvas id="capture-canvas" class="capture-canvas hidden"></canvas>
+        </div>
+
+        <div class="capture-controls">
+          <button type="button" class="btn btn-sky btn-sm" id="btn-start-capture">▶ Selecionar Janela / Aba</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-stop-capture" disabled>■ Parar</button>
+          <button type="button" class="btn btn-sm" id="btn-calibrate" disabled>⌖ Marcar 2 Cantos</button>
+          <button type="button" class="btn btn-sm" id="btn-sync-baseline" disabled>⟳ Ressincronizar</button>
+        </div>
+
+        <div class="toggle-row" style="margin-top: 10px;">
+          <span>Monitorar lances automaticamente em segundo plano</span>
+          <input type="checkbox" id="chk-auto-detect" checked />
+        </div>
+
+        <div class="hint-banner" id="capture-status">
+          Pronto para capturar. Clique em <strong>▶ Selecionar Janela / Aba</strong> e depois em <strong>🪟 Abrir Janelinha Flutuante</strong>.
+        </div>
+      </div>
+
+      <!-- Aba 2: Tabuleiro sincronizado / ajuste manual -->
+      <div id="pane-board" class="hidden">
         <div class="board-stage">
           <div class="eval-bar" id="main-eval-bar" title="Barra de avaliação (Brancas vs Pretas)">
             <div class="eval-fill-white" id="main-eval-fill"></div>
@@ -51,36 +78,9 @@
           <button type="button" class="btn btn-sm btn-danger" id="btn-reset">⟲ Nova Partida</button>
         </div>
       </div>
-
-      <!-- Aba 2: Captura de tela -->
-      <div id="pane-capture" class="hidden">
-        <div class="capture-box">
-          <div class="capture-placeholder" id="capture-placeholder">
-            <p><strong>Leitor de Tabuleiro em Segundo Plano</strong></p>
-            <p>Compartilhe a janela ou aba onde você está jogando contra o bot. Depois clique nos 2 cantos do tabuleiro para calibrar uma única vez.</p>
-          </div>
-          <canvas id="capture-canvas" class="capture-canvas hidden"></canvas>
-        </div>
-
-        <div class="capture-controls">
-          <button type="button" class="btn btn-sky btn-sm" id="btn-start-capture">▶ Selecionar Janela / Aba</button>
-          <button type="button" class="btn btn-danger btn-sm" id="btn-stop-capture" disabled>■ Parar</button>
-          <button type="button" class="btn btn-sm" id="btn-calibrate" disabled>⌖ Calibrar 2 Cantos</button>
-          <button type="button" class="btn btn-sm" id="btn-sync-baseline" disabled>⟳ Ressincronizar Posição</button>
-        </div>
-
-        <div class="toggle-row" style="margin-top: 10px;">
-          <span>Detectar lances automaticamente na tela</span>
-          <input type="checkbox" id="chk-auto-detect" checked />
-        </div>
-
-        <div class="hint-banner" id="capture-status">
-          Nenhuma janela capturada ainda. Dica: abra a <strong>Abinha Flutuante</strong> no topo para ver o melhor lance por cima da tela do jogo!
-        </div>
-      </div>
     </section>
 
-    <!-- Coluna Direita: Recomendação, Configurações e Bot Local -->
+    <!-- Coluna Direita: Jogada Indicada + Configurações -->
     <aside class="right-stack">
       <section class="best-move-hero">
         <div class="hero-top">
@@ -99,19 +99,19 @@
       </section>
 
       <section class="card">
-        <h2 class="card-title">⚙️ Configurações do Agente</h2>
+        <h2 class="card-title">⚙️ Configuração Rápida</h2>
         <div class="form-grid">
           <div class="field">
-            <label for="select-side">Meu Lado</label>
+            <label for="select-side">Estou jogando de</label>
             <select id="select-side">
-              <option value="all" selected>Ambos (Analisar tudo)</option>
-              <option value="w">Brancas</option>
-              <option value="b">Pretas</option>
+              <option value="w" selected>Brancas (embaixo)</option>
+              <option value="b">Pretas (embaixo)</option>
+              <option value="all">Ambos (analisar tudo)</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="select-preset">Velocidade / Profundidade</label>
+            <label for="select-preset">Velocidade / Força</label>
             <select id="select-preset">
               <option value="fast">Rápido (0,45s • prof. 14)</option>
               <option value="balanced" selected>Equilibrado (1,0s • prof. 17)</option>
@@ -119,33 +119,21 @@
             </select>
           </div>
 
-          <div class="field">
-            <label for="select-multipv">Sugestões (MultiPV)</label>
-            <select id="select-multipv">
-              <option value="1">Apenas #1 (Melhor lance)</option>
-              <option value="2">Top 2 lances</option>
-              <option value="3" selected>Top 3 lances</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="range-sparring-skill">Bot de Treino (<span id="sparring-skill-label">Nível 6/20 (~1460 Elo)</span>)</label>
-            <input type="range" id="range-sparring-skill" min="0" max="20" value="6" />
-          </div>
-
           <div class="field full">
-            <label class="toggle-row" for="chk-sparring">
-              <span>🤖 Jogar aqui contra Bot local (para testar agora)</span>
-              <input type="checkbox" id="chk-sparring" />
-            </label>
+            <label for="select-multipv">Opções exibidas</label>
+            <select id="select-multipv">
+              <option value="1" selected>Apenas #1 (Melhor jogada)</option>
+              <option value="2">Top 2 jogadas</option>
+              <option value="3">Top 3 jogadas</option>
+            </select>
           </div>
         </div>
       </section>
 
       <section class="card">
-        <h2 class="card-title">📜 Histórico &amp; Posição (FEN / PGN)</h2>
+        <h2 class="card-title">📜 Posição &amp; Histórico (Opcional)</h2>
         <div class="fen-row" style="margin-bottom: 10px;">
-          <input type="text" id="input-fen" placeholder="Cole um FEN ou PGN e clique em Carregar" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:0.8rem;" />
+          <input type="text" id="input-fen" placeholder="Cole um FEN ou PGN se começar no meio do jogo" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:0.8rem;" />
           <button type="button" class="btn btn-sm" id="btn-load-fen">Carregar</button>
         </div>
         <div class="moves-log" id="moves-log"></div>
