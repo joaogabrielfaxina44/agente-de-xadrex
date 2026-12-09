@@ -1,0 +1,4 @@
+# Logs e temporários
+.DS_Store
+Thumbs.db
+*.log

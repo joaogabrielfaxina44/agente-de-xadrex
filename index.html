@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agente de Xadrez — Stockfish 19 Local (0 Tokens)</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">♟️</div>
+      <div>
+        <h1 class="brand-title">Agente de Xadrez</h1>
+        <p class="brand-sub">Stockfish 19 WASM • 100% local no navegador • 0 tokens • GitHub Pages</p>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <div class="status-pill" id="engine-status-pill">
+        <span class="dot"></span>
+        <span id="engine-status-text">Inicializando motor...</span>
+      </div>
+      <button type="button" class="btn btn-primary" id="btn-open-pip">
+        🪟 Abrir Abinha Flutuante
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Coluna Esquerda: Tabuleiro & Captura de Tela -->
+    <section class="card">
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" id="tab-btn-board">♟️ Tabuleiro Sincronizado</button>
+        <button type="button" class="tab-btn" id="tab-btn-capture">📺 Capturar Tela / Aba do Bot</button>
+      </div>
+
+      <!-- Aba 1: Tabuleiro interativo -->
+      <div id="pane-board">
+        <div class="board-stage">
+          <div class="eval-bar" id="main-eval-bar" title="Barra de avaliação (Brancas vs Pretas)">
+            <div class="eval-fill-white" id="main-eval-fill"></div>
+          </div>
+          <div id="main-board" style="flex: 1;"></div>
+        </div>
+
+        <div class="board-toolbar">
+          <button type="button" class="btn btn-sm" id="btn-undo">↩ Desfazer</button>
+          <button type="button" class="btn btn-sm" id="btn-flip">⇅ Girar Tabuleiro</button>
+          <button type="button" class="btn btn-sm" id="btn-copy-fen">📋 Copiar FEN</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-reset">⟲ Nova Partida</button>
+        </div>
+      </div>
+
+      <!-- Aba 2: Captura de tela -->
+      <div id="pane-capture" class="hidden">
+        <div class="capture-box">
+          <div class="capture-placeholder" id="capture-placeholder">
+            <p><strong>Leitor de Tabuleiro em Segundo Plano</strong></p>
+            <p>Compartilhe a janela ou aba onde você está jogando contra o bot. Depois clique nos 2 cantos do tabuleiro para calibrar uma única vez.</p>
+          </div>
+          <canvas id="capture-canvas" class="capture-canvas hidden"></canvas>
+        </div>
+
+        <div class="capture-controls">
+          <button type="button" class="btn btn-sky btn-sm" id="btn-start-capture">▶ Selecionar Janela / Aba</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-stop-capture" disabled>■ Parar</button>
+          <button type="button" class="btn btn-sm" id="btn-calibrate" disabled>⌖ Calibrar 2 Cantos</button>
+          <button type="button" class="btn btn-sm" id="btn-sync-baseline" disabled>⟳ Ressincronizar Posição</button>
+        </div>
+
+        <div class="toggle-row" style="margin-top: 10px;">
+          <span>Detectar lances automaticamente na tela</span>
+          <input type="checkbox" id="chk-auto-detect" checked />
+        </div>
+
+        <div class="hint-banner" id="capture-status">
+          Nenhuma janela capturada ainda. Dica: abra a <strong>Abinha Flutuante</strong> no topo para ver o melhor lance por cima da tela do jogo!
+        </div>
+      </div>
+    </section>
+
+    <!-- Coluna Direita: Recomendação, Configurações e Bot Local -->
+    <aside class="right-stack">
+      <section class="best-move-hero">
+        <div class="hero-top">
+          <span class="turn-badge" id="hero-turn-badge">Vez das Brancas</span>
+          <span class="score-badge" id="hero-score-badge">0.00</span>
+        </div>
+
+        <div class="move-main">
+          <span class="move-san" id="hero-san">--</span>
+          <span class="move-uci" id="hero-uci">-- → --</span>
+        </div>
+
+        <p class="move-reason" id="hero-reason">Carregando análise local do Stockfish 19...</p>
+
+        <div class="pv-list" id="pv-list"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">⚙️ Configurações do Agente</h2>
+        <div class="form-grid">
+          <div class="field">
+            <label for="select-side">Meu Lado</label>
+            <select id="select-side">
+              <option value="all" selected>Ambos (Analisar tudo)</option>
+              <option value="w">Brancas</option>
+              <option value="b">Pretas</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="select-preset">Velocidade / Profundidade</label>
+            <select id="select-preset">
+              <option value="fast">Rápido (0,45s • prof. 14)</option>
+              <option value="balanced" selected>Equilibrado (1,0s • prof. 17)</option>
+              <option value="deep">Máximo / Mate Rápido (2,4s • prof. 20)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="select-multipv">Sugestões (MultiPV)</label>
+            <select id="select-multipv">
+              <option value="1">Apenas #1 (Melhor lance)</option>
+              <option value="2">Top 2 lances</option>
+              <option value="3" selected>Top 3 lances</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="range-sparring-skill">Bot de Treino (<span id="sparring-skill-label">Nível 6/20 (~1460 Elo)</span>)</label>
+            <input type="range" id="range-sparring-skill" min="0" max="20" value="6" />
+          </div>
+
+          <div class="field full">
+            <label class="toggle-row" for="chk-sparring">
+              <span>🤖 Jogar aqui contra Bot local (para testar agora)</span>
+              <input type="checkbox" id="chk-sparring" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">📜 Histórico &amp; Posição (FEN / PGN)</h2>
+        <div class="fen-row" style="margin-bottom: 10px;">
+          <input type="text" id="input-fen" placeholder="Cole um FEN ou PGN e clique em Carregar" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:0.8rem;" />
+          <button type="button" class="btn btn-sm" id="btn-load-fen">Carregar</button>
+        </div>
+        <div class="moves-log" id="moves-log"></div>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
