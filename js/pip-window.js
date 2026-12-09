@@ -5,8 +5,8 @@ import { BoardUI } from './board-ui.js';
  * Exibe a melhor jogada, alternativas (#2/#3 quando ativas) e o mini-tabuleiro com setas.
  */
 export class FloatingAssistantWindow {
-  constructor({ onScanNow, onForceMyTurn, onFlip }) {
-    this.onScanNow = onScanNow;
+  constructor({ onReset, onForceMyTurn, onFlip }) {
+    this.onReset = onReset;
     this.onForceMyTurn = onForceMyTurn;
     this.onFlip = onFlip;
     this.pipWin = null;
@@ -102,9 +102,9 @@ export class FloatingAssistantWindow {
         </div>
 
         <div class="pip-actions">
-          <button type="button" class="btn btn-sm" id="pip-scan" title="Tirar foto da tela agora">📸 Ler</button>
-          <button type="button" class="btn btn-sm" id="pip-myturn" title="Forçar análise na minha vez">⚡ Minha Vez</button>
+          <button type="button" class="btn btn-sm" id="pip-myturn" title="Forçar análise na minha vez">⚡ Analisar</button>
           <button type="button" class="btn btn-sm" id="pip-flip" title="Girar tabuleiro">⇅ Girar</button>
+          <button type="button" class="btn btn-sm btn-danger" id="pip-reset" title="Reiniciar partida">⟲ Nova</button>
         </div>
       </div>
     `;
@@ -123,9 +123,9 @@ export class FloatingAssistantWindow {
       scanInfo: doc.getElementById('pip-scan-info'),
     };
 
-    doc.getElementById('pip-scan').addEventListener('click', () => this.onScanNow && this.onScanNow());
     doc.getElementById('pip-myturn').addEventListener('click', () => this.onForceMyTurn && this.onForceMyTurn());
     doc.getElementById('pip-flip').addEventListener('click', () => this.onFlip && this.onFlip());
+    doc.getElementById('pip-reset').addEventListener('click', () => this.onReset && this.onReset());
 
     this.miniBoard = new BoardUI(this.els.board, { interactive: false });
 

@@ -12,8 +12,6 @@ const PRESETS = {
   mate: { movetime: 4500, depth: 22, label: 'Mate Rápido' },
 };
 
-const START_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
-
 function expandPlacement(placement) {
   const rows = placement.split('/');
   if (rows.length !== 8) return null;
@@ -46,7 +44,6 @@ function isPlausiblePlacement(placement) {
     const p = cells[i];
     if (p === 'K') wK++;
     if (p === 'k') bK++;
-    // Não pode haver peão na 1ª ou 8ª fileira
     if ((i < 8 || i >= 56) && (p === 'P' || p === 'p')) return false;
   }
   return wK === 1 && bK === 1;
@@ -59,27 +56,6 @@ function inferCastlingRights(cells) {
   if (cells[4] === 'k' && cells[7] === 'r') rights += 'k';
   if (cells[4] === 'k' && cells[0] === 'r') rights += 'q';
   return rights || '-';
-}
-
-function inferTurnFromDiff(prevPlacement, nextPlacement, fallbackTurn) {
-  if (!prevPlacement) return fallbackTurn;
-  const prev = expandPlacement(prevPlacement);
-  const next = expandPlacement(nextPlacement);
-  if (!prev || !next) return fallbackTurn;
-
-  let whiteMoved = 0;
-  let blackMoved = 0;
-  for (let i = 0; i < 64; i++) {
-    if (prev[i] === next[i]) continue;
-    // Se uma peça branca saiu da casa i (ficou vazia)
-    if (prev[i] && prev[i] === prev[i].toUpperCase() && next[i] === '') whiteMoved++;
-    // Se uma peça preta saiu da casa i (ficou vazia)
-    if (prev[i] && prev[i] === prev[i].toLowerCase() && next[i] === '') blackMoved++;
-  }
-
-  if (blackMoved > whiteMoved) return 'w'; // Pretas acabaram de jogar -> vez das Brancas
-  if (whiteMoved > blackMoved) return 'b'; // Brancas acabaram de jogar -> vez das Pretas
-  return fallbackTurn;
 }
 
 class ChessAgentApp {
@@ -129,7 +105,10 @@ class ChessAgentApp {
       startCaptureBtn: document.getElementById('btn-start-capture'),
       stopCaptureBtn: document.getElementById('btn-stop-capture'),
       calibrateBtn: document.getElementById('btn-calibrate'),
-      scanNowBtn: document.getElementById('btn-scan-now'),
+      syncBaselineBtn: document.getElementById('btn-sync-baseline'),
+      scanNeuralBtn: document.getElementById('btn-scan-neural'),
+      captureResetBtn: document.getElementById('btn-capture-reset'),
+      nudgeBtns: document.querySelectorAll('[data-nudge]'),
       autoDetectChk: document.getElementById('chk-auto-detect'),
       intervalSelect: document.getElementById('select-interval'),
       captureCanvas: document.getElementById('capture-canvas'),
@@ -161,18 +140,22 @@ class ChessAgentApp {
     });
 
     this.floatingWin = new FloatingAssistantWindow({
-      onScanNow: () => this.scanScreenNow(),
+      onReset: () => this.resetGame(),
       onForceMyTurn: () => this.forceMyTurnAnalysis(),
       onFlip: () => this.flipBoard(),
     });
 
     this.vision = new BoardVision({
       previewCanvas: this.el.captureCanvas,
-      onBoardRecognized: (event) => this._handleRecognizedBoard(event),
+      getChessState: () => this.chess,
+      onMoveDetected: (moves, scanCount) => this._handleDetectedMoves(moves, scanCount),
+      onBoardRecognized: (event) => this._handleNeuralBoard(event),
       onStatusChange: (msg, isWarn) => this._setCaptureStatus(msg, isWarn),
       onModelStateChange: (state, text) => this._setVisionPill(state, text),
       onCalibrationChange: (rect, step) => {
-        this.el.scanNowBtn.disabled = !rect || step !== 0;
+        const ready = Boolean(rect && step === 0);
+        this.el.syncBaselineBtn.disabled = !ready;
+        this.el.scanNeuralBtn.disabled = !ready;
       },
       onStreamEnded: () => {
         this._updateCaptureUiState(false);
@@ -231,6 +214,7 @@ class ChessAgentApp {
     this.el.undoBtn.addEventListener('click', () => this.undoMove());
     this.el.flipBtn.addEventListener('click', () => this.flipBoard());
     this.el.resetBtn.addEventListener('click', () => this.resetGame());
+    this.el.captureResetBtn.addEventListener('click', () => this.resetGame());
     this.el.forceMyTurnBtn.addEventListener('click', () => this.forceMyTurnAnalysis());
 
     this.el.copyFenBtn.addEventListener('click', async () => {
@@ -257,9 +241,6 @@ class ChessAgentApp {
       this.latestAnalysis = null;
       this._refreshAll();
       this._triggerAnalysisIfNeeded();
-      if (this.vision.isCapturing() && this.vision.rect) {
-        this.vision.scanNow(true);
-      }
     });
 
     this.el.presetSelect.addEventListener('change', (e) => {
@@ -275,7 +256,7 @@ class ChessAgentApp {
     });
 
     this.el.intervalSelect.addEventListener('change', (e) => {
-      this.vision.setScanInterval(Number(e.target.value) || 1000);
+      this.vision.setScanInterval(Number(e.target.value) || 800);
     });
 
     this.el.startCaptureBtn.addEventListener('click', async () => {
@@ -299,19 +280,99 @@ class ChessAgentApp {
       }
     });
 
-    this.el.scanNowBtn.addEventListener('click', () => this.scanScreenNow());
+    this.el.syncBaselineBtn.addEventListener('click', () => {
+      if (this.vision.syncBaseline()) {
+        this._setCaptureStatus('Referência visual ressincronizada com a tela atual.');
+      }
+    });
+
+    this.el.scanNeuralBtn.addEventListener('click', async () => {
+      try {
+        this._setCaptureStatus('Lendo peças atuais com IA visual...');
+        await this.vision.scanNeuralNow();
+      } catch (err) {
+        this._setCaptureStatus(err.message || 'Falha na leitura neural.', true);
+      }
+    });
+
+    this.el.nudgeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.vision.rect) return;
+        const kind = btn.dataset.nudge;
+        const step = 0.0025;
+        if (kind === 'left') this.vision.nudgeRect(-step, 0, 0, 0);
+        if (kind === 'right') this.vision.nudgeRect(step, 0, 0, 0);
+        if (kind === 'up') this.vision.nudgeRect(0, -step, 0, 0);
+        if (kind === 'down') this.vision.nudgeRect(0, step, 0, 0);
+        if (kind === 'shrink') this.vision.nudgeRect(step, step, -step * 2, -step * 2);
+        if (kind === 'grow') this.vision.nudgeRect(-step, -step, step * 2, step * 2);
+      });
+    });
 
     this.el.autoDetectChk.addEventListener('change', (e) => {
       this.vision.setAutoDetect(e.target.checked);
     });
   }
 
-  scanScreenNow() {
-    if (!this.vision.isCapturing() || !this.vision.rect) {
-      this._setCaptureStatus('Inicie a captura e marque os 2 cantos primeiro.', true);
+  _handleDetectedMoves(moves, scanCount) {
+    const timeStr = new Date().toLocaleTimeString('pt-BR', { hour12: false });
+    this.lastScanInfo = `Leitura #${scanCount} (${timeStr})`;
+
+    const labels = [];
+    for (const m of moves) {
+      const res = this.chess.move({
+        from: m.from,
+        to: m.to,
+        promotion: m.promotion,
+      });
+      if (!res) break;
+      this.lastMove = { from: res.from, to: res.to };
+      labels.push(`${toPortugueseSan(res.san)} (${res.from}→${res.to})`);
+    }
+
+    if (labels.length > 0) {
+      this.latestAnalysis = null;
+      this.boardUI.clearSelection();
+      this._setCaptureStatus(`Lance detectado (${timeStr}): ${labels.join(' • ')}`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+    }
+  }
+
+  _handleNeuralBoard({ placement, scanCount, timestamp }) {
+    const timeStr = timestamp.toLocaleTimeString('pt-BR', { hour12: false });
+    this.lastScanInfo = `IA #${scanCount} (${timeStr})`;
+
+    if (!isPlausiblePlacement(placement)) {
+      this._setCaptureStatus(`Leitura IA (${timeStr}): não foi possível confirmar os 2 reis — ajuste os 2 cantos ou carregue o FEN.`, true);
       return;
     }
-    this.vision.scanNow(true);
+
+    const cells = expandPlacement(placement);
+    const castling = inferCastlingRights(cells);
+    const desiredTurn = this.playerSide === 'b' ? 'b' : 'w';
+    const otherTurn = desiredTurn === 'w' ? 'b' : 'w';
+
+    let loaded = false;
+    for (const tryTurn of [desiredTurn, otherTurn]) {
+      const candidateFen = `${placement} ${tryTurn} ${castling} - 0 1`;
+      try {
+        this.chess = new Chess(candidateFen);
+        loaded = true;
+        break;
+      } catch {
+        // tenta turno oposto
+      }
+    }
+
+    if (loaded) {
+      this.lastMove = null;
+      this.latestAnalysis = null;
+      this.boardUI.clearSelection();
+      this._setCaptureStatus(`Posição escaneada por IA (${timeStr})! Confira na aba Tabuleiro se precisar ajustar.`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+    }
   }
 
   forceMyTurnAnalysis() {
@@ -319,153 +380,16 @@ class ChessAgentApp {
     if (this.chess.turn() !== desiredTurn) {
       const parts = this.chess.fen().split(' ');
       parts[1] = desiredTurn;
-      parts[3] = '-'; // limpa en passant se trocou turno manualmente
+      parts[3] = '-';
       try {
         this.chess.load(parts.join(' '));
       } catch {
-        // se inválido (ex: rei adversário em xeque), mantém atual
+        // mantém se posição ilegal com esse turno
       }
     }
     this.latestAnalysis = null;
     this._refreshAll();
     this._triggerAnalysisIfNeeded(true);
-  }
-
-  /**
-   * Recebe a leitura real das 64 casas da foto tirada pela rede neural local.
-   * Tenta casar com 1 lance legal, 2 lances legais (você + bot) ou sincronização direta por FEN.
-   */
-  _handleRecognizedBoard({ placement, changed, scanCount, timestamp }) {
-    const timeStr = timestamp.toLocaleTimeString('pt-BR', { hour12: false });
-    this.lastScanInfo = `Foto #${scanCount} (${timeStr})`;
-
-    const currentPlacement = this.chess.fen().split(' ')[0];
-
-    if (!isPlausiblePlacement(placement)) {
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): quadro obstruído ou calibragem fora do tabuleiro — aguardando próxima foto.`, true);
-      this._renderRecommendation();
-      return;
-    }
-
-    if (placement === currentPlacement) {
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): tabuleiro sincronizado.`);
-      // Se ainda não analisamos esta posição e é a vez do usuário, dispara
-      if (!this.latestAnalysis && this._shouldAnalyzeCurrentTurn()) {
-        this._triggerAnalysisIfNeeded();
-      } else {
-        this._renderRecommendation();
-      }
-      return;
-    }
-
-    // 1) Verifica se equivale à posição inicial de uma nova partida
-    if (placement === START_PLACEMENT) {
-      this.chess.reset();
-      this.lastMove = null;
-      this.latestAnalysis = null;
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): nova partida detectada na tela!`);
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
-      return;
-    }
-
-    // 2) Tenta casar com exatamente 1 lance legal a partir do estado atual
-    const onePly = this._findMatchingLegalMove(this.chess, placement);
-    if (onePly) {
-      const res = this.chess.move(onePly);
-      this.lastMove = { from: res.from, to: res.to };
-      this.latestAnalysis = null;
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): lance lido → ${toPortugueseSan(res.san)} (${res.from} → ${res.to})`);
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
-      return;
-    }
-
-    // 3) Tenta casar com 2 lances legais seguidos (ex: você jogou e o bot respondeu em < 1s)
-    const twoPly = this._findMatchingTwoPly(this.chess, placement);
-    if (twoPly) {
-      const r1 = this.chess.move(twoPly[0]);
-      const r2 = this.chess.move(twoPly[1]);
-      this.lastMove = { from: r2.from, to: r2.to };
-      this.latestAnalysis = null;
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): 2 lances lidos → ${toPortugueseSan(r1.san)}, ${toPortugueseSan(r2.san)}`);
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
-      return;
-    }
-
-    // 4) Sincronização direta por FEN (ex: entrou no meio da partida ou pulou vários lances)
-    const cells = expandPlacement(placement);
-    const castling = inferCastlingRights(cells);
-    const fallbackTurn = this.playerSide === 'b' ? 'b' : 'w';
-    const guessedTurn = inferTurnFromDiff(changed ? currentPlacement : null, placement, fallbackTurn);
-    const otherTurn = guessedTurn === 'w' ? 'b' : 'w';
-
-    let loaded = false;
-    for (const tryTurn of [guessedTurn, otherTurn]) {
-      const candidateFen = `${placement} ${tryTurn} ${castling} - 0 1`;
-      try {
-        const probe = new Chess(candidateFen);
-        this.chess = probe;
-        loaded = true;
-        break;
-      } catch {
-        // tenta o turno oposto caso o rei adversário estivesse em xeque
-      }
-    }
-
-    if (loaded) {
-      this.lastMove = null;
-      this.latestAnalysis = null;
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): posição lida diretamente da tela!`);
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
-    } else {
-      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): leitura incerta (verifique os 2 cantos da grade).`, true);
-    }
-  }
-
-  _findMatchingLegalMove(chess, targetPlacement) {
-    const moves = chess.moves({ verbose: true });
-    const clone = new Chess(chess.fen());
-    for (const m of moves) {
-      clone.move(m);
-      if (clone.fen().split(' ')[0] === targetPlacement) {
-        return m;
-      }
-      clone.undo();
-    }
-    return null;
-  }
-
-  _findMatchingTwoPly(chess, targetPlacement) {
-    const curCells = expandPlacement(chess.fen().split(' ')[0]);
-    const tgtCells = expandPlacement(targetPlacement);
-    if (!curCells || !tgtCells) return null;
-
-    // Filtra apenas primeiros lances cuja casa de origem mudou na imagem final (muito rápido)
-    const files = 'abcdefgh';
-    const sqToIdx = (sq) => (8 - Number(sq[1])) * 8 + files.indexOf(sq[0]);
-
-    const firstMoves = chess.moves({ verbose: true }).filter((m) => {
-      const idx = sqToIdx(m.from);
-      return curCells[idx] !== tgtCells[idx];
-    });
-
-    const clone = new Chess(chess.fen());
-    for (const m1 of firstMoves) {
-      clone.move(m1);
-      const secondMoves = clone.moves({ verbose: true });
-      for (const m2 of secondMoves) {
-        clone.move(m2);
-        if (clone.fen().split(' ')[0] === targetPlacement) {
-          return [m1, m2];
-        }
-        clone.undo();
-      }
-      clone.undo();
-    }
-    return null;
   }
 
   _shouldAnalyzeCurrentTurn() {
@@ -512,7 +436,9 @@ class ChessAgentApp {
     this.el.startCaptureBtn.disabled = active;
     this.el.stopCaptureBtn.disabled = !active;
     this.el.calibrateBtn.disabled = !active;
-    this.el.scanNowBtn.disabled = !active || !this.vision.rect;
+    const ready = active && Boolean(this.vision.rect);
+    this.el.syncBaselineBtn.disabled = !ready;
+    this.el.scanNeuralBtn.disabled = !ready;
   }
 
   _setCaptureStatus(msg, isWarn = false) {
@@ -542,6 +468,9 @@ class ChessAgentApp {
     this.lastMove = { from: result.from, to: result.to };
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
+    if (this.vision.isCapturing()) {
+      this.vision.syncBaseline();
+    }
     this._refreshAll();
     this._triggerAnalysisIfNeeded();
     return result;
@@ -555,6 +484,9 @@ class ChessAgentApp {
     this.lastMove = prev ? { from: prev.from, to: prev.to } : null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
+    if (this.vision.isCapturing()) {
+      this.vision.syncBaseline();
+    }
     this._refreshAll();
     this._triggerAnalysisIfNeeded();
   }
@@ -564,9 +496,6 @@ class ChessAgentApp {
     this.boardUI.setOrientation(this.orientation);
     this.vision.setFlipped(this.orientation === 'b');
     this._refreshAll();
-    if (this.vision.isCapturing() && this.vision.rect) {
-      this.vision.scanNow(true);
-    }
   }
 
   resetGame() {
@@ -574,6 +503,10 @@ class ChessAgentApp {
     this.lastMove = null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
+    if (this.vision.isCapturing()) {
+      this.vision.syncBaseline();
+      this._setCaptureStatus('Partida reiniciada na posição inicial e ressincronizada.');
+    }
     this._refreshAll();
     this._triggerAnalysisIfNeeded();
   }
@@ -607,6 +540,9 @@ class ChessAgentApp {
     this.lastMove = prev ? { from: prev.from, to: prev.to } : null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
+    if (this.vision.isCapturing()) {
+      this.vision.syncBaseline();
+    }
     this._refreshAll();
     this._triggerAnalysisIfNeeded();
   }
@@ -694,7 +630,7 @@ class ChessAgentApp {
   _renderMovesLog() {
     const history = this.chess.history();
     if (!history.length) {
-      this.el.movesLog.textContent = 'Posição pronta. Selecione a aba do jogo e marque os 2 cantos do tabuleiro.';
+      this.el.movesLog.textContent = 'Posição inicial pronta. Inicie a captura na aba do jogo.';
       return;
     }
 

@@ -53,20 +53,32 @@
           <button type="button" class="btn btn-sky btn-sm" id="btn-start-capture">▶ Selecionar Janela / Aba</button>
           <button type="button" class="btn btn-danger btn-sm" id="btn-stop-capture" disabled>■ Parar</button>
           <button type="button" class="btn btn-sm" id="btn-calibrate" disabled>⌖ Marcar 2 Cantos</button>
-          <button type="button" class="btn btn-sm" id="btn-scan-now" disabled>📸 Ler Tela Agora</button>
+          <button type="button" class="btn btn-sm" id="btn-sync-baseline" disabled>⟳ Ressincronizar</button>
+          <button type="button" class="btn btn-sm" id="btn-scan-neural" disabled title="Usar rede neural para ler partida já em andamento">📸 Ler Meio de Jogo (IA)</button>
+          <button type="button" class="btn btn-sm" id="btn-capture-reset">⟲ Nova Partida</button>
+        </div>
+
+        <div class="capture-controls" style="margin-top: 8px;">
+          <span style="font-size:0.75rem;color:var(--muted);align-self:center;">Ajuste fino:</span>
+          <button type="button" class="btn btn-sm" data-nudge="left">←</button>
+          <button type="button" class="btn btn-sm" data-nudge="up">↑</button>
+          <button type="button" class="btn btn-sm" data-nudge="down">↓</button>
+          <button type="button" class="btn btn-sm" data-nudge="right">→</button>
+          <button type="button" class="btn btn-sm" data-nudge="shrink">- Tam</button>
+          <button type="button" class="btn btn-sm" data-nudge="grow">+ Tam</button>
         </div>
 
         <div class="form-grid" style="margin-top: 10px;">
           <label class="toggle-row" for="chk-auto-detect">
-            <span>Ler tela automaticamente</span>
+            <span>Detectar lances em tempo real</span>
             <input type="checkbox" id="chk-auto-detect" checked />
           </label>
           <div class="field">
             <select id="select-interval" aria-label="Intervalo de captura">
-              <option value="700">Foto a cada 0,7s</option>
-              <option value="1000" selected>Foto a cada 1,0s</option>
-              <option value="1500">Foto a cada 1,5s</option>
-              <option value="2000">Foto a cada 2,0s</option>
+              <option value="500">Verificar a cada 0,5s</option>
+              <option value="800" selected>Verificar a cada 0,8s</option>
+              <option value="1000">Verificar a cada 1,0s</option>
+              <option value="1500">Verificar a cada 1,5s</option>
             </select>
           </div>
         </div>
