@@ -1,23 +1,23 @@
-const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
-const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
-
 /**
- * Gerencia captura de tela/aba via getDisplayMedia, calibração 8x8 e
- * detecção automática de lances legais comparando deltas visuais nas 64 casas.
- * Roda 100% no cliente (Canvas 2D), sem servidores nem tokens.
+ * Captura de tela contínua via getDisplayMedia + reconhecimento neural local (TensorFlow.js)
+ * das 64 casas do tabuleiro a cada ~1 segundo.
+ * Usa o modelo MIT de Elucidation/ChessboardFenTensorflowJs hospedado localmente em models/chessbot/.
+ * 100% local, sem servidor e sem consumo de tokens.
  */
 export class BoardVision {
   constructor({
     previewCanvas,
-    onMoveDetected,
+    onBoardRecognized,
     onStatusChange,
+    onModelStateChange,
     onCalibrationChange,
     onStreamEnded,
   }) {
     this.previewCanvas = previewCanvas;
     this.previewCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
-    this.onMoveDetected = onMoveDetected;
+    this.onBoardRecognized = onBoardRecognized;
     this.onStatusChange = onStatusChange;
+    this.onModelStateChange = onModelStateChange;
     this.onCalibrationChange = onCalibrationChange;
     this.onStreamEnded = onStreamEnded;
 
@@ -28,27 +28,55 @@ export class BoardVision {
     this.video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;top:-9999px;';
     document.body.appendChild(this.video);
 
-    this.workCanvas = document.createElement('canvas');
-    this.workCtx = this.workCanvas.getContext('2d', { willReadFrequently: true });
+    // Canvas 256x256 (8x8 casas de 32x32 px) em tons de cinza para o modelo neural
+    this.cropCanvas = document.createElement('canvas');
+    this.cropCanvas.width = 256;
+    this.cropCanvas.height = 256;
+    this.cropCtx = this.cropCanvas.getContext('2d', { willReadFrequently: true });
 
     this.stream = null;
     this.rafId = null;
-    this.detectTimer = null;
+    this.scanTimer = null;
+    this.scanIntervalMs = 1000;
     this.autoDetect = true;
     this.flipped = false;
 
-    // Coordenadas normalizadas (0..1) do tabuleiro no vídeo
+    this.model = null;
+    this.modelLoading = false;
+    this.scanCount = 0;
+    this.lastPlacement = null;
+
     this.rect = this._loadRect();
-    this.calibrationStep = 0; // 0 = pronto/ocioso, 1 = aguardando 1º canto, 2 = aguardando 2º canto
+    this.calibrationStep = 0; // 0 = pronto, 1 = 1º canto, 2 = 2º canto
     this.tempCorner1 = null;
     this.hoverPoint = null;
 
-    this.baseline = null;
-    this.pendingMoveCandidate = null;
-    this.pendingMoveStreak = 0;
-    this.getChessState = null;
-
     this._bindCanvasEvents();
+  }
+
+  async loadModel() {
+    if (this.model) return this.model;
+    if (this.modelLoading) return null;
+
+    if (!window.tf || typeof window.tf.loadFrozenModel !== 'function') {
+      throw new Error('TensorFlow.js local (vendor/tf.min.js) não foi carregado.');
+    }
+
+    this.modelLoading = true;
+    if (this.onModelStateChange) this.onModelStateChange('loading', 'Carregando IA visual (17 MB)...');
+
+    try {
+      const modelUrl = 'models/chessbot/tensorflowjs_model.pb';
+      const weightsUrl = 'models/chessbot/weights_manifest.json';
+      this.model = await window.tf.loadFrozenModel(modelUrl, weightsUrl);
+      this.modelLoading = false;
+      if (this.onModelStateChange) this.onModelStateChange('ready', 'IA visual pronta');
+      return this.model;
+    } catch (err) {
+      this.modelLoading = false;
+      if (this.onModelStateChange) this.onModelStateChange('error', 'Erro na IA visual');
+      throw err;
+    }
   }
 
   _loadRect() {
@@ -65,7 +93,7 @@ export class BoardVision {
         return parsed;
       }
     } catch {
-      // ignore storage errors
+      // ignore
     }
     return null;
   }
@@ -86,18 +114,21 @@ export class BoardVision {
     return Boolean(this.stream && this.video.readyState >= 2);
   }
 
-  setStateProvider(fn) {
-    this.getChessState = fn;
-  }
-
   setFlipped(flipped) {
     this.flipped = Boolean(flipped);
+    this.lastPlacement = null;
   }
 
   setAutoDetect(enabled) {
     this.autoDetect = Boolean(enabled);
-    this.pendingMoveCandidate = null;
-    this.pendingMoveStreak = 0;
+  }
+
+  setScanInterval(ms) {
+    this.scanIntervalMs = Math.max(400, Math.min(3000, Number(ms) || 1000));
+    if (this.scanTimer) {
+      clearInterval(this.scanTimer);
+      this._startScanLoop();
+    }
   }
 
   async startCapture() {
@@ -107,10 +138,15 @@ export class BoardVision {
 
     this.stopCapture();
 
+    // Inicia o carregamento da IA visual em paralelo
+    this.loadModel().catch((err) => {
+      this._emitStatus(`Erro ao carregar modelo visual: ${err.message}`, true);
+    });
+
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
         cursor: 'never',
-        frameRate: { ideal: 10, max: 15 },
+        frameRate: { ideal: 5, max: 10 },
       },
       audio: false,
     });
@@ -131,12 +167,15 @@ export class BoardVision {
       };
     });
 
+    this.lastPlacement = null;
+    this.scanCount = 0;
     this._startPreviewLoop();
-    this._startDetectionLoop();
+    this._startScanLoop();
 
     if (this.rect) {
-      this.syncBaseline();
-      this._emitStatus('Captura ativa! Grade carregada — monitorando lances.');
+      this._emitStatus('Captura ativa! Tirando foto da tela a cada ' + (this.scanIntervalMs / 1000).toFixed(1) + 's...');
+      if (this.onCalibrationChange) this.onCalibrationChange(this.rect, 0);
+      setTimeout(() => this.scanNow(true), 350);
     } else {
       this.startCalibration();
     }
@@ -147,9 +186,9 @@ export class BoardVision {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    if (this.detectTimer) {
-      clearInterval(this.detectTimer);
-      this.detectTimer = null;
+    if (this.scanTimer) {
+      clearInterval(this.scanTimer);
+      this.scanTimer = null;
     }
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
@@ -158,50 +197,15 @@ export class BoardVision {
       this.stream = null;
     }
     this.video.srcObject = null;
-    this.baseline = null;
-    this.pendingMoveCandidate = null;
-    this.pendingMoveStreak = 0;
+    this.lastPlacement = null;
   }
 
   startCalibration() {
     this.calibrationStep = 1;
     this.tempCorner1 = null;
-    this.baseline = null;
-    this.pendingMoveCandidate = null;
-    this.pendingMoveStreak = 0;
-    this._emitStatus('Clique no canto SUPERIOR ESQUERDO do tabuleiro na prévia.');
+    this.lastPlacement = null;
+    this._emitStatus('Clique no canto SUPERIOR ESQUERDO exato do tabuleiro na prévia.');
     if (this.onCalibrationChange) this.onCalibrationChange(this.rect, this.calibrationStep);
-  }
-
-  clearCalibration() {
-    this.rect = null;
-    this._saveRect();
-    this.baseline = null;
-    if (this.isCapturing()) {
-      this.startCalibration();
-    }
-  }
-
-  nudgeRect(dxNorm, dyNorm, dwNorm = 0) {
-    if (!this.rect) return;
-    this.rect = {
-      x1: Math.max(0, Math.min(0.95, this.rect.x1 + dxNorm)),
-      y1: Math.max(0, Math.min(0.95, this.rect.y1 + dyNorm)),
-      x2: Math.max(0.05, Math.min(1, this.rect.x2 + dxNorm + dwNorm)),
-      y2: Math.max(0.05, Math.min(1, this.rect.y2 + dyNorm + dwNorm)),
-    };
-    this._saveRect();
-    this.syncBaseline();
-  }
-
-  syncBaseline() {
-    if (!this.isCapturing() || !this.rect) return false;
-    const features = this._extractBoardFeatures();
-    if (!features) return false;
-    this.baseline = features;
-    this.pendingMoveCandidate = null;
-    this.pendingMoveStreak = 0;
-    return true;
   }
 
   _emitStatus(text, isWarn = false) {
@@ -216,7 +220,6 @@ export class BoardVision {
       const cw = bounds.width || 1;
       const ch = bounds.height || 1;
 
-      // object-fit: contain math para mapear clique do canvas exatamente no vídeo
       const videoAspect = vw / vh;
       const boxAspect = cw / ch;
       let drawW = cw;
@@ -247,14 +250,13 @@ export class BoardVision {
     });
 
     this.previewCanvas.addEventListener('click', (ev) => {
-      if (!this.isCapturing()) return;
-      if (this.calibrationStep === 0) return;
+      if (!this.isCapturing() || this.calibrationStep === 0) return;
 
       const pt = toNormCoords(ev);
       if (this.calibrationStep === 1) {
         this.tempCorner1 = pt;
         this.calibrationStep = 2;
-        this._emitStatus('Agora clique no canto INFERIOR DIREITO do tabuleiro.');
+        this._emitStatus('Agora clique no canto INFERIOR DIREITO exato do tabuleiro.');
         if (this.onCalibrationChange) this.onCalibrationChange(this.rect, this.calibrationStep);
       } else if (this.calibrationStep === 2 && this.tempCorner1) {
         const x1 = Math.min(this.tempCorner1.x, pt.x);
@@ -273,10 +275,11 @@ export class BoardVision {
         this.calibrationStep = 0;
         this.tempCorner1 = null;
         this.hoverPoint = null;
+        this.lastPlacement = null;
         this._saveRect();
-        this.syncBaseline();
-        this._emitStatus('Tabuleiro calibrado! Monitorando lances automaticamente.');
+        this._emitStatus('Tabuleiro calibrado! Lendo a tela a cada ' + (this.scanIntervalMs / 1000).toFixed(1) + 's.');
         if (this.onCalibrationChange) this.onCalibrationChange(this.rect, 0);
+        this.scanNow(true);
       }
     });
   }
@@ -294,7 +297,6 @@ export class BoardVision {
         const ctx = this.previewCtx;
         ctx.drawImage(this.video, 0, 0, vw, vh);
 
-        // Desenha retângulo em andamento na calibração
         if (this.calibrationStep === 2 && this.tempCorner1 && this.hoverPoint) {
           const rx = Math.min(this.tempCorner1.x, this.hoverPoint.x) * vw;
           const ry = Math.min(this.tempCorner1.y, this.hoverPoint.y) * vh;
@@ -321,7 +323,7 @@ export class BoardVision {
     ctx.strokeRect(rx, ry, rw, rh);
 
     ctx.lineWidth = 1;
-    ctx.globalAlpha = 0.6;
+    ctx.globalAlpha = 0.65;
     for (let i = 1; i < 8; i++) {
       const gx = rx + (rw * i) / 8;
       const gy = ry + (rh * i) / 8;
@@ -338,240 +340,113 @@ export class BoardVision {
     ctx.restore();
   }
 
-  _startDetectionLoop() {
-    this.detectTimer = setInterval(() => {
-      if (!this.isCapturing() || !this.autoDetect || this.calibrationStep !== 0) return;
-      if (!this.rect || !this.baseline || !this.getChessState) return;
-      this._tickDetect();
-    }, 240);
+  _startScanLoop() {
+    this.scanTimer = setInterval(() => {
+      if (!this.isCapturing() || !this.autoDetect || this.calibrationStep !== 0 || !this.rect) return;
+      this.scanNow(false);
+    }, this.scanIntervalMs);
   }
 
   /**
-   * Extrai características de todas as 64 casas com remoção de cor de fundo local,
-   * tornando a leitura resistente a destaques amarelos/verdes de último lance.
+   * Tira uma foto do tabuleiro na tela agora e classifica todas as 64 casas com a rede neural local.
    */
-  _extractBoardFeatures() {
+  scanNow(forceEmit = false) {
+    if (!this.isCapturing() || !this.rect) return null;
+    if (!this.model) {
+      if (!this.modelLoading) {
+        this.loadModel().catch(() => {});
+      }
+      return null;
+    }
+
     const vw = this.video.videoWidth;
     const vh = this.video.videoHeight;
-    if (!vw || !vh || !this.rect) return null;
+    if (!vw || !vh) return null;
 
     const sx = Math.round(this.rect.x1 * vw);
     const sy = Math.round(this.rect.y1 * vh);
     const sw = Math.max(64, Math.round((this.rect.x2 - this.rect.x1) * vw));
     const sh = Math.max(64, Math.round((this.rect.y2 - this.rect.y1) * vh));
 
-    // Normaliza todo o tabuleiro para 128x128 (cada casa = 16x16 px)
-    const boardSize = 128;
-    const sqSize = 16;
-    if (this.workCanvas.width !== boardSize || this.workCanvas.height !== boardSize) {
-      this.workCanvas.width = boardSize;
-      this.workCanvas.height = boardSize;
+    this.cropCtx.imageSmoothingEnabled = true;
+    this.cropCtx.imageSmoothingQuality = 'high';
+    this.cropCtx.drawImage(this.video, sx, sy, sw, sh, 0, 0, 256, 256);
+
+    // Converte o recorte 256x256 para escala de cinza (formato exato esperado pelo modelo)
+    const imgData = this.cropCtx.getImageData(0, 0, 256, 256);
+    const px = imgData.data;
+    for (let i = 0; i < px.length; i += 4) {
+      const gray = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+      px[i] = gray;
+      px[i + 1] = gray;
+      px[i + 2] = gray;
     }
+    this.cropCtx.putImageData(imgData, 0, 0);
 
-    this.workCtx.drawImage(this.video, sx, sy, sw, sh, 0, 0, boardSize, boardSize);
-    const data = this.workCtx.getImageData(0, 0, boardSize, boardSize).data;
+    const tf = window.tf;
+    const rawPredictions = tf.tidy(() => {
+      const tensor = tf.fromPixels(this.cropCanvas).asType('float32');
+      const files = [];
+      for (let col = 0; col < 8; col++) {
+        files[col] = tensor.slice([0, col * 32, 0], [256, 32, 1]).reshape([8, 1024]);
+      }
+      const tiles = tf.concat(files);
+      const output = this.model.execute({ Input: tiles, KeepProb: tf.scalar(1.0) });
+      return Array.from(output.dataSync());
+    });
 
-    const squares = new Map();
+    const placement = this._predictionsToPlacement(rawPredictions);
+    this.scanCount++;
 
-    for (let vr = 0; vr < 8; vr++) {
-      for (let vc = 0; vc < 8; vc++) {
-        const r = this.flipped ? 7 - vr : vr;
-        const c = this.flipped ? 7 - vc : vc;
-        const sqName = FILES[c] + RANKS[r];
-
-        const baseX = vc * sqSize;
-        const baseY = vr * sqSize;
-
-        // Estima cor de fundo usando os 4 cantos internos da casa (evita bordas externas e peça central)
-        const cornerOffsets = [
-          [2, 2], [2, 13], [13, 2], [13, 13],
-          [3, 2], [12, 2], [2, 12], [13, 12],
-        ];
-        let bgR = 0;
-        let bgG = 0;
-        let bgB = 0;
-        for (const [ox, oy] of cornerOffsets) {
-          const idx = ((baseY + oy) * boardSize + (baseX + ox)) * 4;
-          bgR += data[idx];
-          bgG += data[idx + 1];
-          bgB += data[idx + 2];
-        }
-        bgR /= cornerOffsets.length;
-        bgG /= cornerOffsets.length;
-        bgB /= cornerOffsets.length;
-
-        // Amostra região central 10x10 (px 3..12) subtraindo fundo local
-        const fgVec = new Float32Array(100);
-        const lumaPatch = new Float32Array(100);
-        let energy = 0;
-        let k = 0;
-
-        for (let py = 3; py <= 12; py++) {
-          for (let px = 3; px <= 12; px++) {
-            const idx = ((baseY + py) * boardSize + (baseX + px)) * 4;
-            const rr = data[idx];
-            const gg = data[idx + 1];
-            const bb = data[idx + 2];
-
-            const diffBg = (Math.abs(rr - bgR) + Math.abs(gg - bgG) + Math.abs(bb - bgB)) / 3;
-            fgVec[k] = diffBg;
-            lumaPatch[k] = 0.299 * rr + 0.587 * gg + 0.114 * bb;
-            energy += diffBg;
-            k++;
-          }
-        }
-
-        squares.set(sqName, {
-          fgVec,
-          lumaPatch,
-          energy: energy / 100,
+    if (forceEmit || placement !== this.lastPlacement) {
+      const changed = placement !== this.lastPlacement;
+      this.lastPlacement = placement;
+      if (this.onBoardRecognized) {
+        this.onBoardRecognized({
+          placement,
+          changed,
+          scanCount: this.scanCount,
+          timestamp: new Date(),
         });
       }
-    }
-
-    return squares;
-  }
-
-  _tickDetect() {
-    const chess = this.getChessState();
-    if (!chess || chess.isGameOver()) return;
-
-    const current = this._extractBoardFeatures();
-    if (!current) return;
-
-    const legalMoves = chess.moves({ verbose: true });
-    if (!legalMoves.length) return;
-
-    // Calcula diferença visual por casa entre baseline e frame atual
-    const deltaBySq = new Map();
-    let significantlyChangedCount = 0;
-
-    for (const [sq, curFeat] of current.entries()) {
-      const baseFeat = this.baseline.get(sq);
-      if (!baseFeat) continue;
-
-      let fgDiff = 0;
-      for (let i = 0; i < 100; i++) {
-        fgDiff += Math.abs(curFeat.fgVec[i] - baseFeat.fgVec[i]);
-      }
-      fgDiff /= 100;
-
-      const energyDelta = Math.abs(curFeat.energy - baseFeat.energy);
-      const score = fgDiff * 0.75 + energyDelta * 0.5;
-      deltaBySq.set(sq, {
-        score,
-        fgDiff,
-        curEnergy: curFeat.energy,
-        baseEnergy: baseFeat.energy,
-      });
-
-      if (score > 11) {
-        significantlyChangedCount++;
-      }
-    }
-
-    // Se nada mudou ou muitas casas estão cobertas (tooltip/popup), ignora
-    if (significantlyChangedCount < 2 || significantlyChangedCount > 8) {
-      this.pendingMoveCandidate = null;
-      this.pendingMoveStreak = 0;
-      return;
-    }
-
-    // Avalia cada lance legal para descobrir qual explica melhor as casas alteradas
-    const scoredMoves = [];
-    for (const m of legalMoves) {
-      const affected = this._affectedSquares(m);
-      let affectedScore = 0;
-      let unaffectedPenalty = 0;
-
-      for (const [sq, d] of deltaBySq.entries()) {
-        if (affected.has(sq)) {
-          affectedScore += d.score;
-        } else if (d.score > 9) {
-          unaffectedPenalty += (d.score - 9) * 1.4;
-        }
-      }
-
-      const fromDelta = deltaBySq.get(m.from);
-      const toDelta = deltaBySq.get(m.to);
-      if (!fromDelta || !toDelta) continue;
-
-      // Casa de origem deve ter ficado vazia (energia atual bem menor que energia anterior)
-      const emptiedBonus = fromDelta.baseEnergy - fromDelta.curEnergy;
-      // Casa de destino deve conter peça (energia atual razoável)
-      const occupiedBonus = Math.min(20, toDelta.curEnergy) * 0.6;
-
-      // Penaliza se a casa de origem ainda parece cheia ou se o destino ficou totalmente vazio
-      if (fromDelta.curEnergy > 14 && fromDelta.curEnergy > fromDelta.baseEnergy * 0.7) {
-        continue;
-      }
-
-      const totalScore =
-        affectedScore / affected.size +
-        emptiedBonus * 0.55 +
-        occupiedBonus -
-        unaffectedPenalty;
-
-      scoredMoves.push({
-        move: m,
-        key: `${m.from}${m.to}${m.promotion || ''}`,
-        totalScore,
+    } else if (this.onBoardRecognized) {
+      this.onBoardRecognized({
+        placement,
+        changed: false,
+        scanCount: this.scanCount,
+        timestamp: new Date(),
       });
     }
 
-    if (!scoredMoves.length) {
-      this.pendingMoveCandidate = null;
-      this.pendingMoveStreak = 0;
-      return;
-    }
-
-    scoredMoves.sort((a, b) => b.totalScore - a.totalScore);
-    const best = scoredMoves[0];
-    const second = scoredMoves[1];
-
-    // Threshold mínimo e margem de confiança sobre o 2º candidato
-    const margin = second ? best.totalScore - second.totalScore : best.totalScore;
-    if (best.totalScore < 13 || margin < 2.2) {
-      this.pendingMoveCandidate = null;
-      this.pendingMoveStreak = 0;
-      return;
-    }
-
-    // Exige confirmação em 2 leituras consecutivas (~240ms) para evitar ler durante animação
-    if (this.pendingMoveCandidate === best.key) {
-      this.pendingMoveStreak++;
-    } else {
-      this.pendingMoveCandidate = best.key;
-      this.pendingMoveStreak = 1;
-    }
-
-    if (this.pendingMoveStreak >= 2) {
-      this.baseline = current;
-      this.pendingMoveCandidate = null;
-      this.pendingMoveStreak = 0;
-      if (this.onMoveDetected) {
-        this.onMoveDetected(best.move);
-      }
-    }
+    return placement;
   }
 
-  _affectedSquares(move) {
-    const set = new Set([move.from, move.to]);
-    // Roque
-    if (move.flags.includes('k')) {
-      const rank = move.color === 'w' ? '1' : '8';
-      set.add(`h${rank}`);
-      set.add(`f${rank}`);
-    } else if (move.flags.includes('q')) {
-      const rank = move.color === 'w' ? '1' : '8';
-      set.add(`a${rank}`);
-      set.add(`d${rank}`);
+  _predictionsToPlacement(predictions) {
+    const labels = '1KQRBNPkqrbnp';
+    const rows = [];
+    for (let rank = 0; rank < 8; rank++) {
+      let rowStr = '';
+      for (let file = 0; file < 8; file++) {
+        const cls = predictions[rank + file * 8] || 0;
+        rowStr += labels[cls] || '1';
+      }
+      rows.push(rowStr);
     }
-    // En passant
-    if (move.flags.includes('e')) {
-      const capturedRank = move.color === 'w' ? '5' : '4';
-      set.add(`${move.to[0]}${capturedRank}`);
+
+    let basicFen = rows
+      .join('/')
+      .replace(/11111111/g, '8')
+      .replace(/1111111/g, '7')
+      .replace(/111111/g, '6')
+      .replace(/11111/g, '5')
+      .replace(/1111/g, '4')
+      .replace(/111/g, '3')
+      .replace(/11/g, '2');
+
+    // Se o jogador está com as Pretas embaixo, inverte o tabuleiro 180 graus
+    if (this.flipped) {
+      basicFen = basicFen.split('').reverse().join('');
     }
-    return set;
+    return basicFen;
   }
 }

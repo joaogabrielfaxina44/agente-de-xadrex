@@ -19,6 +19,7 @@ export class BoardUI {
     this.arrows = [];
     this.chess = null;
     this.pendingPromotion = null;
+    this._lastGridKey = '';
     this._buildDom();
   }
 
@@ -81,12 +82,24 @@ export class BoardUI {
     this.chess = chess;
     this.lastMove = lastMove;
     this.arrows = arrows;
+
+    const fenPlacement = chess.fen().split(' ')[0];
+    const inCheck = chess.inCheck();
+    const turn = chess.turn();
+    const lastMoveKey = lastMove ? `${lastMove.from}-${lastMove.to}` : '';
+    const gridKey = `${fenPlacement}|${this.orientation}|${this.selectedSquare || ''}|${lastMoveKey}|${inCheck ? turn : ''}`;
+
+    // Evita reconstruir os 64 quadrados do DOM quando apenas as setas da análise mudam
+    if (gridKey === this._lastGridKey) {
+      this._renderArrows();
+      return;
+    }
+
+    this._lastGridKey = gridKey;
     this.pendingPromotion = null;
     this.promoModal.classList.add('hidden');
 
     const board = chess.board();
-    const inCheck = chess.inCheck();
-    const turn = chess.turn();
 
     const rowIndices = this.orientation === 'w' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
     const colIndices = this.orientation === 'w' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];

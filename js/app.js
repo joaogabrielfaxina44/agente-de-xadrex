@@ -6,21 +6,93 @@ import { FloatingAssistantWindow } from './pip-window.js';
 import { PIECE_NAMES_PT, toPortugueseSan } from './pieces.js';
 
 const PRESETS = {
-  fast: { movetime: 450, depth: 14, label: 'Rápido' },
-  balanced: { movetime: 1000, depth: 17, label: 'Equilibrado' },
-  deep: { movetime: 2400, depth: 20, label: 'Máximo / Mate Rápido' },
+  light: { movetime: 350, depth: 10, label: 'Leve' },
+  moderate: { movetime: 1100, depth: 15, label: 'Moderado' },
+  strong: { movetime: 2600, depth: 19, label: 'Forte' },
+  mate: { movetime: 4500, depth: 22, label: 'Mate Rápido' },
 };
+
+const START_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+
+function expandPlacement(placement) {
+  const rows = placement.split('/');
+  if (rows.length !== 8) return null;
+  const cells = [];
+  for (const row of rows) {
+    let count = 0;
+    for (const ch of row) {
+      if (ch >= '1' && ch <= '8') {
+        const n = Number(ch);
+        for (let i = 0; i < n; i++) cells.push('');
+        count += n;
+      } else if ('KQRBNPkqrbnp'.includes(ch)) {
+        cells.push(ch);
+        count++;
+      } else {
+        return null;
+      }
+    }
+    if (count !== 8) return null;
+  }
+  return cells;
+}
+
+function isPlausiblePlacement(placement) {
+  const cells = expandPlacement(placement);
+  if (!cells) return false;
+  let wK = 0;
+  let bK = 0;
+  for (let i = 0; i < 64; i++) {
+    const p = cells[i];
+    if (p === 'K') wK++;
+    if (p === 'k') bK++;
+    // Não pode haver peão na 1ª ou 8ª fileira
+    if ((i < 8 || i >= 56) && (p === 'P' || p === 'p')) return false;
+  }
+  return wK === 1 && bK === 1;
+}
+
+function inferCastlingRights(cells) {
+  let rights = '';
+  if (cells[60] === 'K' && cells[63] === 'R') rights += 'K';
+  if (cells[60] === 'K' && cells[56] === 'R') rights += 'Q';
+  if (cells[4] === 'k' && cells[7] === 'r') rights += 'k';
+  if (cells[4] === 'k' && cells[0] === 'r') rights += 'q';
+  return rights || '-';
+}
+
+function inferTurnFromDiff(prevPlacement, nextPlacement, fallbackTurn) {
+  if (!prevPlacement) return fallbackTurn;
+  const prev = expandPlacement(prevPlacement);
+  const next = expandPlacement(nextPlacement);
+  if (!prev || !next) return fallbackTurn;
+
+  let whiteMoved = 0;
+  let blackMoved = 0;
+  for (let i = 0; i < 64; i++) {
+    if (prev[i] === next[i]) continue;
+    // Se uma peça branca saiu da casa i (ficou vazia)
+    if (prev[i] && prev[i] === prev[i].toUpperCase() && next[i] === '') whiteMoved++;
+    // Se uma peça preta saiu da casa i (ficou vazia)
+    if (prev[i] && prev[i] === prev[i].toLowerCase() && next[i] === '') blackMoved++;
+  }
+
+  if (blackMoved > whiteMoved) return 'w'; // Pretas acabaram de jogar -> vez das Brancas
+  if (whiteMoved > blackMoved) return 'b'; // Brancas acabaram de jogar -> vez das Pretas
+  return fallbackTurn;
+}
 
 class ChessAgentApp {
   constructor() {
     this.chess = new Chess();
     this.playerSide = 'w'; // 'w' | 'b' | 'all'
     this.orientation = 'w';
-    this.presetKey = 'balanced';
-    this.multiPV = 1;
+    this.presetKey = 'moderate';
+    this.multiPV = 3;
 
     this.lastMove = null;
     this.latestAnalysis = null;
+    this.lastScanInfo = '';
 
     this.analyzer = new StockfishClient('engine/stockfish-19-lite-single.js');
 
@@ -35,6 +107,8 @@ class ChessAgentApp {
     this.el = {
       enginePill: document.getElementById('engine-status-pill'),
       enginePillText: document.getElementById('engine-status-text'),
+      visionPill: document.getElementById('vision-status-pill'),
+      visionPillText: document.getElementById('vision-status-text'),
       openPipBtn: document.getElementById('btn-open-pip'),
 
       tabCaptureBtn: document.getElementById('tab-btn-capture'),
@@ -50,12 +124,14 @@ class ChessAgentApp {
       flipBtn: document.getElementById('btn-flip'),
       resetBtn: document.getElementById('btn-reset'),
       copyFenBtn: document.getElementById('btn-copy-fen'),
+      forceMyTurnBtn: document.getElementById('btn-force-my-turn'),
 
       startCaptureBtn: document.getElementById('btn-start-capture'),
       stopCaptureBtn: document.getElementById('btn-stop-capture'),
       calibrateBtn: document.getElementById('btn-calibrate'),
-      syncBaselineBtn: document.getElementById('btn-sync-baseline'),
+      scanNowBtn: document.getElementById('btn-scan-now'),
       autoDetectChk: document.getElementById('chk-auto-detect'),
+      intervalSelect: document.getElementById('select-interval'),
       captureCanvas: document.getElementById('capture-canvas'),
       capturePlaceholder: document.getElementById('capture-placeholder'),
       captureStatus: document.getElementById('capture-status'),
@@ -65,6 +141,7 @@ class ChessAgentApp {
       heroSan: document.getElementById('hero-san'),
       heroUci: document.getElementById('hero-uci'),
       heroReason: document.getElementById('hero-reason'),
+      heroTelemetry: document.getElementById('hero-telemetry'),
       pvList: document.getElementById('pv-list'),
 
       sideSelect: document.getElementById('select-side'),
@@ -84,40 +161,31 @@ class ChessAgentApp {
     });
 
     this.floatingWin = new FloatingAssistantWindow({
-      onUndo: () => this.undoMove(),
+      onScanNow: () => this.scanScreenNow(),
+      onForceMyTurn: () => this.forceMyTurnAnalysis(),
       onFlip: () => this.flipBoard(),
-      onReset: () => this.resetGame(),
     });
 
     this.vision = new BoardVision({
       previewCanvas: this.el.captureCanvas,
-      onMoveDetected: (detectedMove) => {
-        const applied = this._applyMove({
-          from: detectedMove.from,
-          to: detectedMove.to,
-          promotion: detectedMove.promotion,
-        });
-        if (applied) {
-          this._setCaptureStatus(`Lance detectado na tela: ${toPortugueseSan(applied.san)} (${applied.from} → ${applied.to})`);
-        }
-      },
+      onBoardRecognized: (event) => this._handleRecognizedBoard(event),
       onStatusChange: (msg, isWarn) => this._setCaptureStatus(msg, isWarn),
+      onModelStateChange: (state, text) => this._setVisionPill(state, text),
       onCalibrationChange: (rect, step) => {
-        this.el.syncBaselineBtn.disabled = !rect || step !== 0;
+        this.el.scanNowBtn.disabled = !rect || step !== 0;
       },
       onStreamEnded: () => {
         this._updateCaptureUiState(false);
         this._setCaptureStatus('Captura encerrada.');
       },
     });
-    this.vision.setStateProvider(() => this.chess);
 
     this.analyzer.onReady = () => {
-      this._setEnginePill('ready', 'Stockfish 19 pronto (0 tokens)');
-      this._triggerAnalysis();
+      this._setEnginePill('ready', 'Stockfish 19 pronto');
+      this._triggerAnalysisIfNeeded();
     };
     this.analyzer.onError = (err) => {
-      this._setEnginePill('error', 'Erro ao iniciar Stockfish WASM');
+      this._setEnginePill('error', 'Erro no Stockfish WASM');
       console.error('Erro Stockfish:', err);
     };
     this.analyzer.onUpdate = (snapshot) => {
@@ -126,13 +194,13 @@ class ChessAgentApp {
     };
     this.analyzer.onBestMove = (snapshot) => {
       this.latestAnalysis = snapshot;
-      this._setEnginePill('ready', 'Stockfish 19 pronto (0 tokens)');
+      this._setEnginePill('ready', 'Stockfish 19 pronto');
       this._renderRecommendation();
     };
   }
 
   _bootEngine() {
-    this._setEnginePill('loading', 'Carregando Stockfish 19 WASM...');
+    this._setEnginePill('loading', 'Carregando Stockfish 19...');
     this.analyzer.init().catch((err) => {
       this._setEnginePill('error', 'Falha no Web Worker (use HTTPS/GitHub Pages)');
       console.error(err);
@@ -163,6 +231,7 @@ class ChessAgentApp {
     this.el.undoBtn.addEventListener('click', () => this.undoMove());
     this.el.flipBtn.addEventListener('click', () => this.flipBoard());
     this.el.resetBtn.addEventListener('click', () => this.resetGame());
+    this.el.forceMyTurnBtn.addEventListener('click', () => this.forceMyTurnAnalysis());
 
     this.el.copyFenBtn.addEventListener('click', async () => {
       try {
@@ -184,19 +253,29 @@ class ChessAgentApp {
         this.orientation = this.playerSide;
         this.boardUI.setOrientation(this.orientation);
         this.vision.setFlipped(this.orientation === 'b');
-        if (this.vision.isCapturing()) this.vision.syncBaseline();
       }
+      this.latestAnalysis = null;
       this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+      if (this.vision.isCapturing() && this.vision.rect) {
+        this.vision.scanNow(true);
+      }
     });
 
     this.el.presetSelect.addEventListener('change', (e) => {
       this.presetKey = e.target.value;
-      this._triggerAnalysis();
+      this.latestAnalysis = null;
+      this._triggerAnalysisIfNeeded(true);
     });
 
     this.el.multipvSelect.addEventListener('change', (e) => {
       this.multiPV = Number(e.target.value) || 1;
-      this._triggerAnalysis();
+      this.latestAnalysis = null;
+      this._triggerAnalysisIfNeeded(true);
+    });
+
+    this.el.intervalSelect.addEventListener('change', (e) => {
+      this.vision.setScanInterval(Number(e.target.value) || 1000);
     });
 
     this.el.startCaptureBtn.addEventListener('click', async () => {
@@ -220,14 +299,202 @@ class ChessAgentApp {
       }
     });
 
-    this.el.syncBaselineBtn.addEventListener('click', () => {
-      if (this.vision.syncBaseline()) {
-        this._setCaptureStatus('Referência visual ressincronizada com a posição atual.');
-      }
-    });
+    this.el.scanNowBtn.addEventListener('click', () => this.scanScreenNow());
 
     this.el.autoDetectChk.addEventListener('change', (e) => {
       this.vision.setAutoDetect(e.target.checked);
+    });
+  }
+
+  scanScreenNow() {
+    if (!this.vision.isCapturing() || !this.vision.rect) {
+      this._setCaptureStatus('Inicie a captura e marque os 2 cantos primeiro.', true);
+      return;
+    }
+    this.vision.scanNow(true);
+  }
+
+  forceMyTurnAnalysis() {
+    const desiredTurn = this.playerSide === 'b' ? 'b' : 'w';
+    if (this.chess.turn() !== desiredTurn) {
+      const parts = this.chess.fen().split(' ');
+      parts[1] = desiredTurn;
+      parts[3] = '-'; // limpa en passant se trocou turno manualmente
+      try {
+        this.chess.load(parts.join(' '));
+      } catch {
+        // se inválido (ex: rei adversário em xeque), mantém atual
+      }
+    }
+    this.latestAnalysis = null;
+    this._refreshAll();
+    this._triggerAnalysisIfNeeded(true);
+  }
+
+  /**
+   * Recebe a leitura real das 64 casas da foto tirada pela rede neural local.
+   * Tenta casar com 1 lance legal, 2 lances legais (você + bot) ou sincronização direta por FEN.
+   */
+  _handleRecognizedBoard({ placement, changed, scanCount, timestamp }) {
+    const timeStr = timestamp.toLocaleTimeString('pt-BR', { hour12: false });
+    this.lastScanInfo = `Foto #${scanCount} (${timeStr})`;
+
+    const currentPlacement = this.chess.fen().split(' ')[0];
+
+    if (!isPlausiblePlacement(placement)) {
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): quadro obstruído ou calibragem fora do tabuleiro — aguardando próxima foto.`, true);
+      this._renderRecommendation();
+      return;
+    }
+
+    if (placement === currentPlacement) {
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): tabuleiro sincronizado.`);
+      // Se ainda não analisamos esta posição e é a vez do usuário, dispara
+      if (!this.latestAnalysis && this._shouldAnalyzeCurrentTurn()) {
+        this._triggerAnalysisIfNeeded();
+      } else {
+        this._renderRecommendation();
+      }
+      return;
+    }
+
+    // 1) Verifica se equivale à posição inicial de uma nova partida
+    if (placement === START_PLACEMENT) {
+      this.chess.reset();
+      this.lastMove = null;
+      this.latestAnalysis = null;
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): nova partida detectada na tela!`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+      return;
+    }
+
+    // 2) Tenta casar com exatamente 1 lance legal a partir do estado atual
+    const onePly = this._findMatchingLegalMove(this.chess, placement);
+    if (onePly) {
+      const res = this.chess.move(onePly);
+      this.lastMove = { from: res.from, to: res.to };
+      this.latestAnalysis = null;
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): lance lido → ${toPortugueseSan(res.san)} (${res.from} → ${res.to})`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+      return;
+    }
+
+    // 3) Tenta casar com 2 lances legais seguidos (ex: você jogou e o bot respondeu em < 1s)
+    const twoPly = this._findMatchingTwoPly(this.chess, placement);
+    if (twoPly) {
+      const r1 = this.chess.move(twoPly[0]);
+      const r2 = this.chess.move(twoPly[1]);
+      this.lastMove = { from: r2.from, to: r2.to };
+      this.latestAnalysis = null;
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): 2 lances lidos → ${toPortugueseSan(r1.san)}, ${toPortugueseSan(r2.san)}`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+      return;
+    }
+
+    // 4) Sincronização direta por FEN (ex: entrou no meio da partida ou pulou vários lances)
+    const cells = expandPlacement(placement);
+    const castling = inferCastlingRights(cells);
+    const fallbackTurn = this.playerSide === 'b' ? 'b' : 'w';
+    const guessedTurn = inferTurnFromDiff(changed ? currentPlacement : null, placement, fallbackTurn);
+    const otherTurn = guessedTurn === 'w' ? 'b' : 'w';
+
+    let loaded = false;
+    for (const tryTurn of [guessedTurn, otherTurn]) {
+      const candidateFen = `${placement} ${tryTurn} ${castling} - 0 1`;
+      try {
+        const probe = new Chess(candidateFen);
+        this.chess = probe;
+        loaded = true;
+        break;
+      } catch {
+        // tenta o turno oposto caso o rei adversário estivesse em xeque
+      }
+    }
+
+    if (loaded) {
+      this.lastMove = null;
+      this.latestAnalysis = null;
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): posição lida diretamente da tela!`);
+      this._refreshAll();
+      this._triggerAnalysisIfNeeded();
+    } else {
+      this._setCaptureStatus(`Foto #${scanCount} (${timeStr}): leitura incerta (verifique os 2 cantos da grade).`, true);
+    }
+  }
+
+  _findMatchingLegalMove(chess, targetPlacement) {
+    const moves = chess.moves({ verbose: true });
+    const clone = new Chess(chess.fen());
+    for (const m of moves) {
+      clone.move(m);
+      if (clone.fen().split(' ')[0] === targetPlacement) {
+        return m;
+      }
+      clone.undo();
+    }
+    return null;
+  }
+
+  _findMatchingTwoPly(chess, targetPlacement) {
+    const curCells = expandPlacement(chess.fen().split(' ')[0]);
+    const tgtCells = expandPlacement(targetPlacement);
+    if (!curCells || !tgtCells) return null;
+
+    // Filtra apenas primeiros lances cuja casa de origem mudou na imagem final (muito rápido)
+    const files = 'abcdefgh';
+    const sqToIdx = (sq) => (8 - Number(sq[1])) * 8 + files.indexOf(sq[0]);
+
+    const firstMoves = chess.moves({ verbose: true }).filter((m) => {
+      const idx = sqToIdx(m.from);
+      return curCells[idx] !== tgtCells[idx];
+    });
+
+    const clone = new Chess(chess.fen());
+    for (const m1 of firstMoves) {
+      clone.move(m1);
+      const secondMoves = clone.moves({ verbose: true });
+      for (const m2 of secondMoves) {
+        clone.move(m2);
+        if (clone.fen().split(' ')[0] === targetPlacement) {
+          return [m1, m2];
+        }
+        clone.undo();
+      }
+      clone.undo();
+    }
+    return null;
+  }
+
+  _shouldAnalyzeCurrentTurn() {
+    if (this.chess.isGameOver()) return false;
+    if (this.playerSide === 'all') return true;
+    return this.chess.turn() === this.playerSide;
+  }
+
+  _triggerAnalysisIfNeeded(force = false) {
+    if (this.chess.isGameOver()) {
+      this.analyzer.stop();
+      this._renderRecommendation();
+      return;
+    }
+
+    if (!force && !this._shouldAnalyzeCurrentTurn()) {
+      this.analyzer.stop();
+      this.latestAnalysis = null;
+      this._setEnginePill('ready', 'Aguardando sua vez...');
+      this._renderRecommendation();
+      return;
+    }
+
+    const preset = PRESETS[this.presetKey] || PRESETS.moderate;
+    this._setEnginePill('thinking', `Analisando (${preset.label} • Top ${this.multiPV})...`);
+    this.analyzer.analyze(this.chess.fen(), {
+      movetime: preset.movetime,
+      depth: preset.depth,
+      multiPV: this.multiPV,
     });
   }
 
@@ -245,7 +512,7 @@ class ChessAgentApp {
     this.el.startCaptureBtn.disabled = active;
     this.el.stopCaptureBtn.disabled = !active;
     this.el.calibrateBtn.disabled = !active;
-    this.el.syncBaselineBtn.disabled = !active || !this.vision.rect;
+    this.el.scanNowBtn.disabled = !active || !this.vision.rect;
   }
 
   _setCaptureStatus(msg, isWarn = false) {
@@ -256,6 +523,11 @@ class ChessAgentApp {
   _setEnginePill(state, text) {
     this.el.enginePill.className = `status-pill ${state}`;
     this.el.enginePillText.textContent = text;
+  }
+
+  _setVisionPill(state, text) {
+    this.el.visionPill.className = `status-pill ${state}`;
+    this.el.visionPillText.textContent = text;
   }
 
   _applyMove(moveObj) {
@@ -271,7 +543,7 @@ class ChessAgentApp {
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
     this._refreshAll();
-    this._triggerAnalysis();
+    this._triggerAnalysisIfNeeded();
     return result;
   }
 
@@ -283,21 +555,18 @@ class ChessAgentApp {
     this.lastMove = prev ? { from: prev.from, to: prev.to } : null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
-    if (this.vision.isCapturing()) {
-      this.vision.syncBaseline();
-    }
     this._refreshAll();
-    this._triggerAnalysis();
+    this._triggerAnalysisIfNeeded();
   }
 
   flipBoard() {
     this.orientation = this.orientation === 'w' ? 'b' : 'w';
     this.boardUI.setOrientation(this.orientation);
     this.vision.setFlipped(this.orientation === 'b');
-    if (this.vision.isCapturing()) {
-      this.vision.syncBaseline();
-    }
     this._refreshAll();
+    if (this.vision.isCapturing() && this.vision.rect) {
+      this.vision.scanNow(true);
+    }
   }
 
   resetGame() {
@@ -305,11 +574,8 @@ class ChessAgentApp {
     this.lastMove = null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
-    if (this.vision.isCapturing()) {
-      this.vision.syncBaseline();
-    }
     this._refreshAll();
-    this._triggerAnalysis();
+    this._triggerAnalysisIfNeeded();
   }
 
   _loadFenOrPgn() {
@@ -341,27 +607,8 @@ class ChessAgentApp {
     this.lastMove = prev ? { from: prev.from, to: prev.to } : null;
     this.latestAnalysis = null;
     this.boardUI.clearSelection();
-    if (this.vision.isCapturing()) {
-      this.vision.syncBaseline();
-    }
     this._refreshAll();
-    this._triggerAnalysis();
-  }
-
-  _triggerAnalysis() {
-    if (this.chess.isGameOver()) {
-      this.analyzer.stop();
-      this._renderRecommendation();
-      return;
-    }
-
-    const preset = PRESETS[this.presetKey] || PRESETS.balanced;
-    this._setEnginePill('thinking', 'Analisando melhor lance...');
-    this.analyzer.analyze(this.chess.fen(), {
-      movetime: preset.movetime,
-      depth: preset.depth,
-      multiPV: this.multiPV,
-    });
+    this._triggerAnalysisIfNeeded();
   }
 
   _uciToMoveObj(uci) {
@@ -447,7 +694,7 @@ class ChessAgentApp {
   _renderMovesLog() {
     const history = this.chess.history();
     if (!history.length) {
-      this.el.movesLog.textContent = 'Posição inicial. Inicie a captura de tela ou mova no tabuleiro manual.';
+      this.el.movesLog.textContent = 'Posição pronta. Selecione a aba do jogo e marque os 2 cantos do tabuleiro.';
       return;
     }
 
@@ -466,6 +713,7 @@ class ChessAgentApp {
     const turn = this.chess.turn();
     const isOver = this.chess.isGameOver();
     const isYourTurn = !isOver && (this.playerSide === 'all' || this.playerSide === turn);
+    const preset = PRESETS[this.presetKey] || PRESETS.moderate;
 
     let turnText = turn === 'w' ? 'Vez das Brancas' : 'Vez das Pretas';
     if (isOver) {
@@ -486,6 +734,7 @@ class ChessAgentApp {
       this.el.heroSan.textContent = 'Fim';
       this.el.heroUci.textContent = '--';
       this.el.heroReason.textContent = turnText;
+      this.el.heroTelemetry.textContent = '';
       this.el.heroScoreBadge.textContent = this.chess.isCheckmate() ? 'MATE' : '½-½';
       this.el.heroScoreBadge.classList.toggle('mate', this.chess.isCheckmate());
       this.el.pvList.innerHTML = '';
@@ -507,6 +756,9 @@ class ChessAgentApp {
         isMate: this.chess.isCheckmate(),
         whitePercent: whitePct,
         reason: turnText,
+        altLines: [],
+        telemetryText: '',
+        scanInfoText: this.lastScanInfo,
       });
       return;
     }
@@ -514,6 +766,37 @@ class ChessAgentApp {
     const snap = this.latestAnalysis && this.latestAnalysis.fen === this.chess.fen()
       ? this.latestAnalysis
       : null;
+
+    if (!isYourTurn && !snap) {
+      this.boardUI.render(this.chess, this.lastMove, []);
+      this.el.heroSan.textContent = 'Aguardando';
+      this.el.heroUci.textContent = '-- → --';
+      this.el.heroReason.textContent = 'Esperando o adversário jogar na tela capturada...';
+      this.el.heroTelemetry.textContent = `Modo: ${preset.label} • Top ${this.multiPV}`;
+      this.el.heroScoreBadge.textContent = '...';
+      this.el.heroScoreBadge.classList.remove('mate');
+      this.el.pvList.innerHTML = '';
+
+      this.floatingWin.update({
+        chess: this.chess,
+        lastMove: this.lastMove,
+        arrows: [],
+        orientation: this.orientation,
+        turnText,
+        isYourTurn: false,
+        bestSan: 'Aguardando',
+        bestUciArrows: '-- → --',
+        evalText: '...',
+        isMate: false,
+        whitePercent: 50,
+        reason: 'Vez do adversário...',
+        altLines: [],
+        telemetryText: `${preset.label} • Top ${this.multiPV}`,
+        scanInfoText: this.lastScanInfo,
+      });
+      return;
+    }
+
     const lines = snap ? snap.lines : [];
     const primary = lines[0] || null;
     const bestMoveUci = (snap && snap.bestMove) || (primary && primary.move) || null;
@@ -538,9 +821,15 @@ class ChessAgentApp {
     const isMate = Boolean(primary && primary.whiteMate !== null);
     const whitePct = primary ? evalToWhitePercent(primary.whiteCp, primary.whiteMate) : 50;
 
+    const depthStr = primary ? `Prof. ${primary.depth}/${preset.depth}` : `Prof. --/${preset.depth}`;
+    const timeStr = snap ? `${(snap.elapsedMs / 1000).toFixed(2)}s` : '';
+    const npsStr = primary && primary.nps ? `${Math.round(primary.nps / 1000)}k nós/s` : '';
+    const telemetryText = [preset.label, depthStr, timeStr, npsStr].filter(Boolean).join(' • ');
+
     this.el.heroSan.textContent = desc.san;
     this.el.heroUci.textContent = desc.arrowsText;
     this.el.heroReason.textContent = desc.reason || 'Calculando melhor jogada...';
+    this.el.heroTelemetry.textContent = telemetryText;
     this.el.heroScoreBadge.textContent = evalText;
     this.el.heroScoreBadge.classList.toggle('mate', isMate);
 
@@ -548,24 +837,39 @@ class ChessAgentApp {
     this.el.mainEvalFill.style.height = `${whitePct}%`;
 
     this.el.pvList.innerHTML = '';
+    const altLinesForPip = [];
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const mObj = this._uciToMoveObj(line.move);
       const pvText = this._formatPvLineSan(line.pv, 5);
       const firstMove = pvText.split(' ')[0] || line.move;
+      const lineEval = formatEvalLabel(line.whiteCp, line.whiteMate);
+      const uciArrows = mObj ? `${mObj.from}→${mObj.to}` : line.move;
+
+      if (i > 0) {
+        altLinesForPip.push({
+          rank: i + 1,
+          san: firstMove,
+          uciArrows,
+          evalText: lineEval,
+        });
+      }
+
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'pv-item';
       item.style.width = '100%';
       item.style.textAlign = 'left';
       item.style.cursor = 'pointer';
+      const rankColor = i === 0 ? '#10b981' : i === 1 ? '#38bdf8' : '#f59e0b';
       item.innerHTML = `
         <span class="pv-left">
-          <span class="pv-rank">#${i + 1}</span>
+          <span class="pv-rank" style="color:${rankColor};">#${i + 1}</span>
           <span class="pv-move">${firstMove}</span>
           <span class="pv-line">${pvText}</span>
         </span>
-        <span class="pv-score">${formatEvalLabel(line.whiteCp, line.whiteMate)}</span>
+        <span class="pv-score">${lineEval}</span>
       `;
       item.addEventListener('click', () => {
         if (mObj) this._applyMove(mObj);
@@ -586,6 +890,9 @@ class ChessAgentApp {
       isMate,
       whitePercent: whitePct,
       reason: desc.reason || 'Calculando...',
+      altLines: altLinesForPip,
+      telemetryText: `${preset.label} • ${depthStr}`,
+      scanInfoText: this.lastScanInfo,
     });
   }
 }

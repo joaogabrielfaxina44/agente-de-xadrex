@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agente de Xadrez — Monitor de Tela Local (0 Tokens)</title>
+  <title>Agente de Xadrez — Leitor de Tela Local (0 Tokens)</title>
   <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
@@ -12,11 +12,15 @@
       <div class="brand-icon" aria-hidden="true">♟️</div>
       <div>
         <h1 class="brand-title">Agente de Xadrez</h1>
-        <p class="brand-sub">Captura de tela contínua + janela flutuante • Stockfish 19 local • 0 tokens</p>
+        <p class="brand-sub">Foto a cada 1s + IA Visual local + Stockfish 19 WASM • 0 tokens</p>
       </div>
     </div>
 
     <div class="header-actions">
+      <div class="status-pill" id="vision-status-pill">
+        <span class="dot"></span>
+        <span id="vision-status-text">IA visual sob demanda</span>
+      </div>
       <div class="status-pill" id="engine-status-pill">
         <span class="dot"></span>
         <span id="engine-status-text">Inicializando motor...</span>
@@ -31,16 +35,16 @@
     <!-- Coluna Esquerda: Captura de Tela em Primeiro Plano -->
     <section class="card">
       <div class="tabs" role="tablist">
-        <button type="button" class="tab-btn active" id="tab-btn-capture">📺 Captura de Tela (Principal)</button>
-        <button type="button" class="tab-btn" id="tab-btn-board">♟️ Tabuleiro / Ajuste Manual</button>
+        <button type="button" class="tab-btn active" id="tab-btn-capture">📺 Captura de Tela (Tempo Real)</button>
+        <button type="button" class="tab-btn" id="tab-btn-board">♟️ Tabuleiro Reconhecido</button>
       </div>
 
       <!-- Aba 1 (Padrão): Captura de tela -->
       <div id="pane-capture">
         <div class="capture-box">
           <div class="capture-placeholder" id="capture-placeholder">
-            <p><strong>1. Escolha a janela ou aba do jogo</strong></p>
-            <p>Clique em <em>Selecionar Janela / Aba</em>, escolha onde está o tabuleiro (ex.: Google Chrome) e marque os <strong>2 cantos</strong>. Depois abra a <strong>Janelinha Flutuante</strong> e jogue normalmente.</p>
+            <p><strong>1. Escolha qualquer aba ou janela de xadrez</strong></p>
+            <p>Clique em <em>Selecionar Janela / Aba</em>, marque os <strong>2 cantos exatos</strong> do tabuleiro e abra a <strong>Janelinha Flutuante</strong>. O programa tira uma foto da tela a cada 1 segundo e analisa automaticamente quando for a sua vez.</p>
           </div>
           <canvas id="capture-canvas" class="capture-canvas hidden"></canvas>
         </div>
@@ -49,20 +53,30 @@
           <button type="button" class="btn btn-sky btn-sm" id="btn-start-capture">▶ Selecionar Janela / Aba</button>
           <button type="button" class="btn btn-danger btn-sm" id="btn-stop-capture" disabled>■ Parar</button>
           <button type="button" class="btn btn-sm" id="btn-calibrate" disabled>⌖ Marcar 2 Cantos</button>
-          <button type="button" class="btn btn-sm" id="btn-sync-baseline" disabled>⟳ Ressincronizar</button>
+          <button type="button" class="btn btn-sm" id="btn-scan-now" disabled>📸 Ler Tela Agora</button>
         </div>
 
-        <div class="toggle-row" style="margin-top: 10px;">
-          <span>Monitorar lances automaticamente em segundo plano</span>
-          <input type="checkbox" id="chk-auto-detect" checked />
+        <div class="form-grid" style="margin-top: 10px;">
+          <label class="toggle-row" for="chk-auto-detect">
+            <span>Ler tela automaticamente</span>
+            <input type="checkbox" id="chk-auto-detect" checked />
+          </label>
+          <div class="field">
+            <select id="select-interval" aria-label="Intervalo de captura">
+              <option value="700">Foto a cada 0,7s</option>
+              <option value="1000" selected>Foto a cada 1,0s</option>
+              <option value="1500">Foto a cada 1,5s</option>
+              <option value="2000">Foto a cada 2,0s</option>
+            </select>
+          </div>
         </div>
 
         <div class="hint-banner" id="capture-status">
-          Pronto para capturar. Clique em <strong>▶ Selecionar Janela / Aba</strong> e depois em <strong>🪟 Abrir Janelinha Flutuante</strong>.
+          Clique em <strong>▶ Selecionar Janela / Aba</strong>, marque os 2 cantos do tabuleiro e abra a <strong>🪟 Janelinha Flutuante</strong>.
         </div>
       </div>
 
-      <!-- Aba 2: Tabuleiro sincronizado / ajuste manual -->
+      <!-- Aba 2: Tabuleiro sincronizado -->
       <div id="pane-board" class="hidden">
         <div class="board-stage">
           <div class="eval-bar" id="main-eval-bar" title="Barra de avaliação (Brancas vs Pretas)">
@@ -73,14 +87,14 @@
 
         <div class="board-toolbar">
           <button type="button" class="btn btn-sm" id="btn-undo">↩ Desfazer</button>
-          <button type="button" class="btn btn-sm" id="btn-flip">⇅ Girar Tabuleiro</button>
+          <button type="button" class="btn btn-sm" id="btn-flip">⇅ Girar</button>
           <button type="button" class="btn btn-sm" id="btn-copy-fen">📋 Copiar FEN</button>
-          <button type="button" class="btn btn-sm btn-danger" id="btn-reset">⟲ Nova Partida</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-reset">⟲ Reiniciar</button>
         </div>
       </div>
     </section>
 
-    <!-- Coluna Direita: Jogada Indicada + Configurações -->
+    <!-- Coluna Direita: Jogada Indicada + Configurações Reais -->
     <aside class="right-stack">
       <section class="best-move-hero">
         <div class="hero-top">
@@ -94,46 +108,52 @@
         </div>
 
         <p class="move-reason" id="hero-reason">Carregando análise local do Stockfish 19...</p>
+        <p class="pip-subinfo" id="hero-telemetry" style="margin:6px 0 0;"></p>
 
         <div class="pv-list" id="pv-list"></div>
+
+        <div style="margin-top:10px; display:flex; gap:8px;">
+          <button type="button" class="btn btn-sm" id="btn-force-my-turn" style="flex:1;">⚡ Forçar Análise na Minha Vez</button>
+        </div>
       </section>
 
       <section class="card">
-        <h2 class="card-title">⚙️ Configuração Rápida</h2>
+        <h2 class="card-title">⚙️ Configurações do Motor</h2>
         <div class="form-grid">
           <div class="field">
-            <label for="select-side">Estou jogando de</label>
+            <label for="select-side">Minha Cor</label>
             <select id="select-side">
               <option value="w" selected>Brancas (embaixo)</option>
               <option value="b">Pretas (embaixo)</option>
-              <option value="all">Ambos (analisar tudo)</option>
+              <option value="all">Ambos (analisar sempre)</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="select-preset">Velocidade / Força</label>
+            <label for="select-preset">Nível de Análise (4 modos)</label>
             <select id="select-preset">
-              <option value="fast">Rápido (0,45s • prof. 14)</option>
-              <option value="balanced" selected>Equilibrado (1,0s • prof. 17)</option>
-              <option value="deep">Máximo / Mate Rápido (2,4s • prof. 20)</option>
+              <option value="light">Leve (0,35s • prof. 10)</option>
+              <option value="moderate" selected>Moderado (1,1s • prof. 15)</option>
+              <option value="strong">Forte (2,6s • prof. 19)</option>
+              <option value="mate">Mate Rápido (4,5s • prof. 22)</option>
             </select>
           </div>
 
           <div class="field full">
-            <label for="select-multipv">Opções exibidas</label>
+            <label for="select-multipv">Sugestões (MultiPV)</label>
             <select id="select-multipv">
-              <option value="1" selected>Apenas #1 (Melhor jogada)</option>
-              <option value="2">Top 2 jogadas</option>
-              <option value="3">Top 3 jogadas</option>
+              <option value="1">1ª melhor jogada (apenas #1)</option>
+              <option value="2">1ª e 2ª melhores jogadas (Top 2)</option>
+              <option value="3" selected>1ª, 2ª e 3ª melhores jogadas (Top 3)</option>
             </select>
           </div>
         </div>
       </section>
 
       <section class="card">
-        <h2 class="card-title">📜 Posição &amp; Histórico (Opcional)</h2>
+        <h2 class="card-title">📜 Posição &amp; Histórico (FEN / PGN)</h2>
         <div class="fen-row" style="margin-bottom: 10px;">
-          <input type="text" id="input-fen" placeholder="Cole um FEN ou PGN se começar no meio do jogo" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:0.8rem;" />
+          <input type="text" id="input-fen" placeholder="Cole um FEN ou PGN opcional" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:0.8rem;" />
           <button type="button" class="btn btn-sm" id="btn-load-fen">Carregar</button>
         </div>
         <div class="moves-log" id="moves-log"></div>
@@ -141,6 +161,7 @@
     </aside>
   </main>
 
+  <script src="vendor/tf.min.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

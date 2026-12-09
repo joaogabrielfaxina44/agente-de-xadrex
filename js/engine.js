@@ -1,18 +1,20 @@
 /**
- * Cliente UCI assíncrono para rodar Stockfish 19 WASM em Web Worker.
- * 100% local no navegador, sem APIs externas e sem consumo de tokens.
+ * Cliente UCI com máquina de estados determinística para Stockfish 19 WASM em Web Worker.
+ * Garante que setoption (MultiPV) + isready/readyok completem antes de position/go,
+ * evitando conflitos de fila no stockfish.js.
  */
 export class StockfishClient {
   constructor(workerUrl = 'engine/stockfish-19-lite-single.js') {
     this.workerUrl = workerUrl;
     this.worker = null;
-    this.ready = false;
+    this.state = 'uninitialized'; // uninitialized | booting | idle | stopping | configuring | searching
     this.searchId = 0;
-    this.activeSearchId = 0;
-    this.pendingAnalyze = null;
+    this.activeJob = null;
+    this.pendingJob = null;
     this.currentLines = new Map();
-    this.currentFen = '';
-    this.currentTurn = 'w';
+    this.searchStartMs = 0;
+    this.lastEmitMs = 0;
+
     this.onReady = null;
     this.onError = null;
     this.onUpdate = null;
@@ -23,9 +25,11 @@ export class StockfishClient {
   init() {
     if (this.worker) return this.waitReady();
 
+    this.state = 'booting';
     try {
       this.worker = new Worker(this.workerUrl);
     } catch (err) {
+      this.state = 'uninitialized';
       if (this.onError) this.onError(err);
       return Promise.reject(err);
     }
@@ -43,7 +47,9 @@ export class StockfishClient {
   }
 
   waitReady() {
-    if (this.ready) return Promise.resolve();
+    if (this.state !== 'uninitialized' && this.state !== 'booting') {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       this._readyResolvers.push(resolve);
     });
@@ -55,96 +61,125 @@ export class StockfishClient {
     }
   }
 
-  setSkillLevel(level) {
-    const clamped = Math.max(0, Math.min(20, Number(level) || 20));
-    this._send(`setoption name Skill Level value ${clamped}`);
-  }
-
   stop() {
-    this.pendingAnalyze = null;
-    this.activeSearchId = 0;
-    if (this.worker) {
+    this.pendingJob = null;
+    if (this.state === 'searching') {
+      this.state = 'stopping';
       this._send('stop');
+    } else if (this.state === 'configuring') {
+      this.activeJob = null;
     }
   }
 
   terminate() {
-    this.stop();
+    this.pendingJob = null;
+    this.activeJob = null;
     if (this.worker) {
       this._send('quit');
       this.worker.terminate();
       this.worker = null;
     }
-    this.ready = false;
+    this.state = 'uninitialized';
   }
 
-  analyze(fen, { movetime = 1000, depth = 0, multiPV = 3 } = {}) {
+  analyze(fen, { movetime = 1100, depth = 15, multiPV = 3 } = {}) {
     const reqId = ++this.searchId;
     const parts = fen.split(' ');
     const turn = parts[1] === 'b' ? 'b' : 'w';
+    const pvCount = Math.max(1, Math.min(3, Number(multiPV) || 1));
 
-    this.pendingAnalyze = { reqId, fen, turn, movetime, depth, multiPV };
+    this.pendingJob = {
+      reqId,
+      fen,
+      turn,
+      movetime: Math.max(100, Number(movetime) || 1100),
+      depth: Math.max(1, Number(depth) || 15),
+      multiPV: pvCount,
+    };
 
-    if (!this.ready) {
-      this.init().then(() => {
-        if (this.pendingAnalyze && this.pendingAnalyze.reqId === reqId) {
-          this._startPendingSearch();
-        }
-      });
+    if (this.state === 'uninitialized') {
+      this.init();
       return reqId;
     }
 
-    // Se já há busca em andamento, envia stop e aguarda bestmove anterior antes de iniciar a nova
-    if (this.activeSearchId !== 0) {
+    if (this.state === 'idle') {
+      this._configureNextJob();
+    } else if (this.state === 'searching') {
+      this.state = 'stopping';
       this._send('stop');
-    } else {
-      this._startPendingSearch();
     }
-
+    // Se estiver em 'booting', 'stopping' ou 'configuring', o callback da transição pegará this.pendingJob.
     return reqId;
   }
 
-  _startPendingSearch() {
-    if (!this.pendingAnalyze) return;
-    const { reqId, fen, turn, movetime, depth, multiPV } = this.pendingAnalyze;
-    this.pendingAnalyze = null;
-    this.activeSearchId = reqId;
-    this.currentFen = fen;
-    this.currentTurn = turn;
-    this.currentLines.clear();
-
-    const pvCount = Math.max(1, Math.min(3, Number(multiPV) || 1));
-    this._send(`setoption name MultiPV value ${pvCount}`);
-    this._send(`position fen ${fen}`);
-
-    if (depth && depth > 0 && movetime && movetime > 0) {
-      this._send(`go depth ${depth} movetime ${movetime}`);
-    } else if (depth && depth > 0) {
-      this._send(`go depth ${depth}`);
-    } else {
-      this._send(`go movetime ${movetime || 1000}`);
+  _configureNextJob() {
+    if (!this.pendingJob) {
+      this.state = 'idle';
+      return;
     }
+
+    this.activeJob = this.pendingJob;
+    this.pendingJob = null;
+    this.currentLines.clear();
+    this.state = 'configuring';
+
+    // Aplica MultiPV e espera readyok antes de mandar position + go
+    this._send(`setoption name MultiPV value ${this.activeJob.multiPV}`);
+    this._send('isready');
+  }
+
+  _startActiveJob() {
+    if (!this.activeJob) {
+      this.state = 'idle';
+      return;
+    }
+
+    this.state = 'searching';
+    this.searchStartMs = performance.now();
+    this.lastEmitMs = 0;
+
+    this._send(`position fen ${this.activeJob.fen}`);
+    this._send(`go depth ${this.activeJob.depth} movetime ${this.activeJob.movetime}`);
   }
 
   _handleMessage(line) {
     if (!line) return;
 
     if (line === 'readyok') {
-      this.ready = true;
-      while (this._readyResolvers.length) {
-        const res = this._readyResolvers.shift();
-        res();
+      if (this.state === 'booting') {
+        this.state = 'idle';
+        while (this._readyResolvers.length) {
+          this._readyResolvers.shift()();
+        }
+        if (this.onReady) this.onReady();
+        if (this.pendingJob) {
+          this._configureNextJob();
+        }
+        return;
       }
-      if (this.onReady) this.onReady();
+
+      if (this.state === 'configuring') {
+        if (this.pendingJob) {
+          // Chegou um trabalho mais novo enquanto configurava o antigo
+          this._configureNextJob();
+        } else if (this.activeJob) {
+          this._startActiveJob();
+        } else {
+          this.state = 'idle';
+        }
+        return;
+      }
       return;
     }
 
     if (line.startsWith('info ')) {
-      if (this.activeSearchId === 0 || this.pendingAnalyze) return;
-      const parsed = this._parseInfo(line);
-      if (parsed && parsed.pv && parsed.pv.length > 0) {
+      if (this.state !== 'searching' || !this.activeJob || this.pendingJob) return;
+      const parsed = this._parseInfo(line, this.activeJob.turn);
+      if (parsed && parsed.pv && parsed.pv.length > 0 && parsed.multipv <= this.activeJob.multiPV) {
         this.currentLines.set(parsed.multipv, parsed);
-        if (this.onUpdate) {
+        const now = performance.now();
+        if (this.onUpdate && now - this.lastEmitMs >= 80) {
+          this.lastEmitMs = now;
           this.onUpdate(this._buildSnapshot(false));
         }
       }
@@ -154,25 +189,23 @@ export class StockfishClient {
     if (line.startsWith('bestmove ')) {
       const match = line.match(/^bestmove\s+(\S+)/);
       const bestMoveUci = match ? match[1] : null;
-      const wasCancelledForNext = Boolean(this.pendingAnalyze);
-      const completedId = this.activeSearchId;
-      this.activeSearchId = 0;
+      const wasStopping = this.state === 'stopping';
+      const finishedJob = this.activeJob;
+      this.activeJob = null;
 
-      if (wasCancelledForNext) {
-        this._startPendingSearch();
+      if (this.pendingJob) {
+        this._configureNextJob();
         return;
       }
 
-      if (completedId !== 0 && this.onBestMove) {
-        const snapshot = this._buildSnapshot(true, bestMoveUci);
-        this.onBestMove(snapshot);
+      this.state = 'idle';
+      if (!wasStopping && finishedJob && this.onBestMove) {
+        this.onBestMove(this._buildSnapshot(true, bestMoveUci, finishedJob));
       }
     }
   }
 
-  _parseInfo(line) {
-    // Ignora upperbound/lowerbound parciais se já tivermos uma linha exata na mesma profundidade,
-    // mas aceita linhas com pv válido
+  _parseInfo(line, turn) {
     if (!line.includes(' pv ')) return null;
 
     const depthMatch = line.match(/\bdepth\s+(\d+)/);
@@ -189,10 +222,9 @@ export class StockfishClient {
     const pv = pvMatch[1].trim().split(/\s+/);
     const nps = npsMatch ? Number(npsMatch[1]) : 0;
 
-    // Score vem na perspectiva de quem joga agora (this.currentTurn)
     const sideCp = cpMatch ? Number(cpMatch[1]) : null;
     const sideMate = mateMatch ? Number(mateMatch[1]) : null;
-    const sign = this.currentTurn === 'w' ? 1 : -1;
+    const sign = turn === 'w' ? 1 : -1;
 
     return {
       multipv,
@@ -207,13 +239,23 @@ export class StockfishClient {
     };
   }
 
-  _buildSnapshot(done, bestMoveUci = null) {
-    const lines = [...this.currentLines.values()].sort((a, b) => a.multipv - b.multipv);
+  _buildSnapshot(done, bestMoveUci = null, jobOverride = null) {
+    const job = jobOverride || this.activeJob;
+    const maxPv = job ? job.multiPV : 3;
+    const lines = [...this.currentLines.values()]
+      .filter((l) => l.multipv <= maxPv)
+      .sort((a, b) => a.multipv - b.multipv);
+
     const primary = lines[0] || null;
+    const elapsedMs = this.searchStartMs ? Math.round(performance.now() - this.searchStartMs) : 0;
+
     return {
-      searchId: this.activeSearchId,
-      fen: this.currentFen,
-      turn: this.currentTurn,
+      searchId: job ? job.reqId : 0,
+      fen: job ? job.fen : '',
+      turn: job ? job.turn : 'w',
+      requestedMultiPV: maxPv,
+      requestedDepth: job ? job.depth : 0,
+      elapsedMs,
       done,
       bestMove: bestMoveUci && bestMoveUci !== '(none)' ? bestMoveUci : primary?.move || null,
       lines,
@@ -221,15 +263,11 @@ export class StockfishClient {
   }
 }
 
-/**
- * Converte avaliação de Stockfish para porcentagem da barra (0..100% Brancas)
- */
 export function evalToWhitePercent(whiteCp, whiteMate) {
   if (whiteMate !== null && whiteMate !== undefined) {
     return whiteMate > 0 ? 98 : 2;
   }
   if (whiteCp === null || whiteCp === undefined) return 50;
-  // Curva sigmoide suave usada em interfaces modernas de xadrez
   const pawns = whiteCp / 100;
   const pct = 50 + 50 * (2 / (1 + Math.exp(-0.38 * pawns)) - 1);
   return Math.max(3, Math.min(97, pct));
