@@ -1,21 +1,20 @@
-# ♟️ Agente de Xadrez (Leitura de Tela a cada 1s • 100% Local • 0 Tokens)
+# ♟️ Agente de Xadrez — Stockfish 19 Local (0 Tokens • GitHub Pages)
 
-Assistente tático de xadrez que roda **100% no navegador** (pronto para **GitHub Pages**, sem backend e sem gastar tokens).
+Assistente de xadrez que monitora qualquer aba/janela de jogo em tempo real **100% no navegador**, sem servidor, sem APIs pagas e sem gastar tokens.
 
-## Como funciona
+## Recursos
 
-1. **Captura de qualquer aba ou janela (`getDisplayMedia`):** Selecione a aba onde está o tabuleiro (Chess.com, Lichess ou qualquer outro site) e marque os **2 cantos** do tabuleiro.
-2. **Foto a cada 1 segundo + IA Visual local (`TensorFlow.js`):** Um modelo neural local (`models/chessbot/`) classifica todas as 64 casas da foto automaticamente — acompanhando lances em tempo real e funcionando mesmo se você começar no meio da partida ou se o adversário responder rápido.
-3. **Stockfish 19 WASM (0 tokens):** Sempre que for a sua vez, calcula a melhor jogada com **4 níveis reais** (*Leve*, *Moderado*, *Forte* e *Mate Rápido*) e **MultiPV** (1ª, 2ª e 3ª melhores jogadas).
-4. **Janelinha Flutuante (*Document Picture-in-Picture*):** Fica sempre visível por cima do Chrome mostrando a jogada recomendada, alternativas e o mini-tabuleiro com setas.
+- **Motor #1 do mundo local:** **Stockfish 19 WASM** (`stockfish-19-lite-single`, Hash 64 MB) rodando em *Web Worker*, compatível diretamente com **GitHub Pages**.
+- **Leitura direta das 64 peças em < 5 ms:** Reconhecedor local (`js/piece-recognizer.js` + `js/piece-templates.js`) com subtração de fundo — identifica cada peça, de quem é o turno, de onde veio e para onde foi, imune a destaques amarelos/verdes e sem lag no navegador. Também inclui o botão **✨ Aprender Peças** para adaptar a outros estilos de tabuleiro.
+- **Caminho do xeque-mate mais rápido:** Exibe a sequência forçada de mate assim que detectada, além de **4 níveis reais** (*Leve*, *Moderado*, *Forte* e *Mate Rápido*) e **MultiPV** (1ª, 2ª e 3ª melhores jogadas).
+- **Janelinha Flutuante (*Document Picture-in-Picture*):** Fica sempre visível por cima do navegador exibindo apenas o turno, melhor jogada, alternativas e mini-tabuleiro com setas.
 
-## Como ativar no GitHub Pages
+## Como publicar no GitHub Pages
 
-1. Faça `git push` para a branch `main`.
+1. Faça `git push` na branch `main`.
 2. No GitHub, abra **Settings → Pages → Deploy from a branch (`main` / `(root)`)**.
 
-## Licenças e Créditos
+## Licenças
 
 - **Stockfish 19 WASM (`nmrugg/stockfish.js` v19.0.1):** GPLv3 — [engine/LICENSE-STOCKFISH.txt](engine/LICENSE-STOCKFISH.txt).
 - **chess.js (`v1.4.0`):** BSD 2-Clause — [vendor/LICENSE-CHESSJS.txt](vendor/LICENSE-CHESSJS.txt).
-- **ChessboardFenTensorflowJs (`Elucidation`):** MIT — [models/chessbot/LICENSE-CHESSBOT.txt](models/chessbot/LICENSE-CHESSBOT.txt).

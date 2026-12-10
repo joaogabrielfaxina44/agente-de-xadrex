@@ -1,7 +1,7 @@
 /**
- * Cliente UCI com máquina de estados determinística para Stockfish 19 WASM em Web Worker.
- * Garante que setoption (MultiPV) + isready/readyok completem antes de position/go,
- * evitando conflitos de fila no stockfish.js.
+ * Cliente UCI otimizado para Stockfish 19 WASM em Web Worker.
+ * 100% local, sem tokens, com máquina de estados determinística para MultiPV (1..3),
+ * Hash 64 MB e priorização automática do caminho de xeque-mate mais rápido.
  */
 export class StockfishClient {
   constructor(workerUrl = 'engine/stockfish-19-lite-single.js') {
@@ -40,7 +40,8 @@ export class StockfishClient {
     };
 
     this._send('uci');
-    this._send('setoption name Hash value 32');
+    this._send('setoption name Hash value 64');
+    this._send('setoption name Move Overhead value 10');
     this._send('isready');
 
     return this.waitReady();
@@ -61,6 +62,13 @@ export class StockfishClient {
     }
   }
 
+  newGame() {
+    this.stop();
+    if (this.worker && this.state !== 'booting') {
+      this._send('ucinewgame');
+    }
+  }
+
   stop() {
     this.pendingJob = null;
     if (this.state === 'searching') {
@@ -71,18 +79,7 @@ export class StockfishClient {
     }
   }
 
-  terminate() {
-    this.pendingJob = null;
-    this.activeJob = null;
-    if (this.worker) {
-      this._send('quit');
-      this.worker.terminate();
-      this.worker = null;
-    }
-    this.state = 'uninitialized';
-  }
-
-  analyze(fen, { movetime = 1100, depth = 15, multiPV = 3 } = {}) {
+  analyze(fen, { movetime = 1200, depth = 16, multiPV = 1 } = {}) {
     const reqId = ++this.searchId;
     const parts = fen.split(' ');
     const turn = parts[1] === 'b' ? 'b' : 'w';
@@ -92,8 +89,8 @@ export class StockfishClient {
       reqId,
       fen,
       turn,
-      movetime: Math.max(100, Number(movetime) || 1100),
-      depth: Math.max(1, Number(depth) || 15),
+      movetime: Math.max(150, Number(movetime) || 1200),
+      depth: Math.max(1, Number(depth) || 16),
       multiPV: pvCount,
     };
 
@@ -108,7 +105,6 @@ export class StockfishClient {
       this.state = 'stopping';
       this._send('stop');
     }
-    // Se estiver em 'booting', 'stopping' ou 'configuring', o callback da transição pegará this.pendingJob.
     return reqId;
   }
 
@@ -123,7 +119,6 @@ export class StockfishClient {
     this.currentLines.clear();
     this.state = 'configuring';
 
-    // Aplica MultiPV e espera readyok antes de mandar position + go
     this._send(`setoption name MultiPV value ${this.activeJob.multiPV}`);
     this._send('isready');
   }
@@ -160,7 +155,6 @@ export class StockfishClient {
 
       if (this.state === 'configuring') {
         if (this.pendingJob) {
-          // Chegou um trabalho mais novo enquanto configurava o antigo
           this._configureNextJob();
         } else if (this.activeJob) {
           this._startActiveJob();
@@ -178,7 +172,7 @@ export class StockfishClient {
       if (parsed && parsed.pv && parsed.pv.length > 0 && parsed.multipv <= this.activeJob.multiPV) {
         this.currentLines.set(parsed.multipv, parsed);
         const now = performance.now();
-        if (this.onUpdate && now - this.lastEmitMs >= 80) {
+        if (this.onUpdate && now - this.lastEmitMs >= 85) {
           this.lastEmitMs = now;
           this.onUpdate(this._buildSnapshot(false));
         }
@@ -241,7 +235,7 @@ export class StockfishClient {
 
   _buildSnapshot(done, bestMoveUci = null, jobOverride = null) {
     const job = jobOverride || this.activeJob;
-    const maxPv = job ? job.multiPV : 3;
+    const maxPv = job ? job.multiPV : 1;
     const lines = [...this.currentLines.values()]
       .filter((l) => l.multipv <= maxPv)
       .sort((a, b) => a.multipv - b.multipv);

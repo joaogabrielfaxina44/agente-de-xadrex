@@ -2,13 +2,14 @@ import { BoardUI } from './board-ui.js';
 
 /**
  * Janelinha flutuante minimalista (sempre no topo) via Document Picture-in-Picture API.
- * Exibe a melhor jogada, alternativas (#2/#3 quando ativas) e o mini-tabuleiro com setas.
+ * Mostra o turno, a melhor jogada, o caminho do xeque-mate mais rápido,
+ * alternativas (#2/#3) e o mini-tabuleiro com setas.
  */
 export class FloatingAssistantWindow {
-  constructor({ onReset, onForceMyTurn, onFlip }) {
-    this.onReset = onReset;
+  constructor({ onForceMyTurn, onFlip, onReset }) {
     this.onForceMyTurn = onForceMyTurn;
     this.onFlip = onFlip;
+    this.onReset = onReset;
     this.pipWin = null;
     this.miniBoard = null;
     this.els = null;
@@ -34,11 +35,11 @@ export class FloatingAssistantWindow {
     let win = null;
     if (this.isSupportedNative()) {
       win = await window.documentPictureInPicture.requestWindow({
-        width: 295,
-        height: 445,
+        width: 300,
+        height: 465,
       });
     } else {
-      win = window.open('', 'agente_xadrez_pip', 'popup=yes,width=310,height=465,resizable=yes');
+      win = window.open('', 'agente_xadrez_pip', 'popup=yes,width=315,height=485,resizable=yes');
       if (!win) {
         throw new Error('Permita popups no navegador para abrir a janelinha flutuante.');
       }
@@ -87,6 +88,8 @@ export class FloatingAssistantWindow {
           <span class="move-uci" id="pip-uci">-- → --</span>
         </div>
 
+        <div id="pip-mate-path" class="hint-banner warn hidden" style="margin-top:0;padding:6px 8px;font-size:0.74rem;"></div>
+
         <div id="pip-alts" class="pip-subinfo" style="flex-direction:column; gap:3px;"></div>
 
         <div class="pip-board-box">
@@ -98,7 +101,7 @@ export class FloatingAssistantWindow {
 
         <div class="pip-subinfo">
           <span id="pip-telemetry">Stockfish 19</span>
-          <span id="pip-scan-info"></span>
+          <span id="pip-last-detected"></span>
         </div>
 
         <div class="pip-actions">
@@ -115,12 +118,13 @@ export class FloatingAssistantWindow {
       uci: doc.getElementById('pip-uci'),
       score: doc.getElementById('pip-score'),
       reason: doc.getElementById('pip-reason'),
+      matePath: doc.getElementById('pip-mate-path'),
       alts: doc.getElementById('pip-alts'),
       evalBar: doc.getElementById('pip-eval-bar'),
       evalFill: doc.getElementById('pip-eval-fill'),
       board: doc.getElementById('pip-board'),
       telemetry: doc.getElementById('pip-telemetry'),
-      scanInfo: doc.getElementById('pip-scan-info'),
+      lastDetected: doc.getElementById('pip-last-detected'),
     };
 
     doc.getElementById('pip-myturn').addEventListener('click', () => this.onForceMyTurn && this.onForceMyTurn());
@@ -164,11 +168,12 @@ export class FloatingAssistantWindow {
       bestUciArrows,
       evalText,
       isMate,
+      matePathText,
       whitePercent,
       reason,
       altLines,
       telemetryText,
-      scanInfoText,
+      lastDetectedText,
     } = state;
 
     this.miniBoard.orientation = orientation;
@@ -183,7 +188,14 @@ export class FloatingAssistantWindow {
     this.els.score.classList.toggle('mate', Boolean(isMate));
     this.els.reason.textContent = reason || '';
     this.els.telemetry.textContent = telemetryText || '';
-    this.els.scanInfo.textContent = scanInfoText || '';
+    this.els.lastDetected.textContent = lastDetectedText || '';
+
+    if (matePathText) {
+      this.els.matePath.textContent = matePathText;
+      this.els.matePath.classList.remove('hidden');
+    } else {
+      this.els.matePath.classList.add('hidden');
+    }
 
     if (altLines && altLines.length > 0) {
       this.els.alts.innerHTML = altLines
