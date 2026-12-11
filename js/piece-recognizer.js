@@ -59,9 +59,8 @@ function precomputeTemplates(raw) {
 }
 
 /**
- * Classificador local ultra-rápido (<5ms para 64 casas) baseado em assinatura
- * dual-channel (fg = silhueta subtraída do fundo local, ink = polaridade branca/preta).
- * Imune à cor da casa e a destaques amarelos/verdes de último lance.
+ * Classificador local (<6ms para 64 casas) com subtração de fundo local e verificação
+ * do núcleo central da casa (impede falsos positivos causados por números/bordas laterais).
  */
 export class PieceRecognizer {
   constructor() {
@@ -97,9 +96,6 @@ export class PieceRecognizer {
     }
   }
 
-  /**
-   * Extrai características de um quadrado 20x20 dentro da imagem 160x160 do tabuleiro.
-   */
   _extractPatch(rgba, vr, vc, dx = 0, dy = 0) {
     const baseX = vc * 20;
     const baseY = vr * 20;
@@ -122,12 +118,14 @@ export class PieceRecognizer {
     const fg = new Float32Array(256);
     const ink = new Float32Array(256);
     let fgSum = 0;
+    let coreFgSum = 0;
     let fgNorm = 0;
     let inkNorm = 0;
     let k = 0;
 
     for (let py = 2; py <= 17; py++) {
       const y = baseY + Math.max(0, Math.min(19, py + dy));
+      const inCoreY = py >= 6 && py <= 13;
       for (let px = 2; px <= 17; px++) {
         const x = baseX + Math.max(0, Math.min(19, px + dx));
         const idx = (y * 160 + x) * 4;
@@ -143,6 +141,9 @@ export class PieceRecognizer {
         fg[k] = d;
         ink[k] = inkVal;
         fgSum += d;
+        if (inCoreY && px >= 6 && px <= 13) {
+          coreFgSum += d;
+        }
         fgNorm += d * d;
         inkNorm += inkVal * inkVal;
         k++;
@@ -153,6 +154,7 @@ export class PieceRecognizer {
       fg,
       ink,
       fgMean: fgSum / 256,
+      coreFgMean: coreFgSum / 64,
       fgNorm: Math.sqrt(fgNorm) || 1,
       inkNorm: Math.sqrt(inkNorm) || 1,
     };
@@ -178,8 +180,6 @@ export class PieceRecognizer {
 
   /**
    * Classifica todas as 64 casas diretamente de um ImageData 160x160 do tabuleiro recortado.
-   * Retorna placement FEN (ex: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"),
-   * matriz 8x8 e pontuação média de confiança.
    */
   classifyBoard(imageData160, flipped = false) {
     const rgba = imageData160.data;
@@ -192,13 +192,13 @@ export class PieceRecognizer {
       for (let vc = 0; vc < 8; vc++) {
         const centerPatch = this._extractPatch(rgba, vr, vc, 0, 0);
 
-        // Casa vazia tem fgMean ~0.00-0.05; qualquer peça tem fgMean ~0.25-0.65
-        if (centerPatch.fgMean < 0.11) {
+        // Peça real tem fgMean >= 0.30 e coreFgMean >= 0.35;
+        // casa vazia ou coordenada na borda ("6", "a"...) tem coreFgMean ~0.00-0.06.
+        if (centerPatch.fgMean < 0.16 || centerPatch.coreFgMean < 0.14) {
           row.push('1');
           continue;
         }
 
-        // Busca com pequena tolerância de deslocamento (±1px em 20x20)
         const patches = [centerPatch];
         for (let s = 1; s < SHIFTS.length; s++) {
           patches.push(this._extractPatch(rgba, vr, vc, SHIFTS[s][0], SHIFTS[s][1]));
@@ -221,8 +221,8 @@ export class PieceRecognizer {
           }
         }
 
-        if (bestScore < 0.42) {
-          // Ruído ou obstrução momentânea
+        // Exige alta similaridade real (>= 0.62) para evitar peças fantasmas
+        if (bestScore < 0.62) {
           row.push('1');
         } else {
           row.push(bestKey);
@@ -255,9 +255,6 @@ export class PieceRecognizer {
     };
   }
 
-  /**
-   * Aprende automaticamente as 12 peças direto da posição inicial de qualquer tema de tabuleiro.
-   */
   learnFromStartpos(imageData160, flipped = false) {
     const rgba = imageData160.data;
     const accFg = {};
@@ -272,7 +269,7 @@ export class PieceRecognizer {
         if (lbl === '1') continue;
 
         const patch = this._extractPatch(rgba, vr, vc, 0, 0);
-        if (patch.fgMean < 0.12) {
+        if (patch.fgMean < 0.16 || patch.coreFgMean < 0.14) {
           throw new Error('Posição inicial incompleta na grade. Alinhe os 2 cantos com o jogo no início.');
         }
 

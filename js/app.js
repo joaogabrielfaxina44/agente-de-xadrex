@@ -1,6 +1,6 @@
 import { Chess } from '../vendor/chess.js';
 import { BoardUI } from './board-ui.js';
-import { StockfishClient, evalToWhitePercent, formatEvalLabel } from './engine.js';
+import { StockfishClient, evalToWhitePercent, formatEvalLabel, isStockfishSafeFen } from './engine.js';
 import { BoardVision } from './board-vision.js';
 import { FloatingAssistantWindow } from './pip-window.js';
 import { PIECE_NAMES_PT, toPortugueseSan } from './pieces.js';
@@ -39,17 +39,7 @@ function expandPlacement(placement) {
 }
 
 function isValidPlacement(placement) {
-  const cells = expandPlacement(placement);
-  if (!cells) return false;
-  let wK = 0;
-  let bK = 0;
-  for (let i = 0; i < 64; i++) {
-    const p = cells[i];
-    if (p === 'K') wK++;
-    if (p === 'k') bK++;
-    if ((i < 8 || i >= 56) && (p === 'P' || p === 'p')) return false;
-  }
-  return wK === 1 && bK === 1;
+  return isStockfishSafeFen(`${placement} w - - 0 1`);
 }
 
 function inferCastlingRights(cells) {

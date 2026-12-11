@@ -1,7 +1,61 @@
 /**
- * Cliente UCI otimizado para Stockfish 19 WASM em Web Worker.
- * 100% local, sem tokens, com máquina de estados determinística para MultiPV (1..3),
- * Hash 64 MB e priorização automática do caminho de xeque-mate mais rápido.
+ * Validação estrita de FEN antes de enviar ao Stockfish 19 WASM.
+ * Impede overflow de lista de peças (>16 peças por lado), o que derruba o WASM com ExitStatus.
+ */
+export function isStockfishSafeFen(fen) {
+  if (!fen || typeof fen !== 'string') return false;
+  const parts = fen.trim().split(/\s+/);
+  if (parts.length < 2) return false;
+  const rows = parts[0].split('/');
+  if (rows.length !== 8) return false;
+
+  const counts = { K: 0, Q: 0, R: 0, B: 0, N: 0, P: 0, k: 0, q: 0, r: 0, b: 0, n: 0, p: 0 };
+  let wTotal = 0;
+  let bTotal = 0;
+
+  for (let r = 0; r < 8; r++) {
+    let cols = 0;
+    for (const ch of rows[r]) {
+      if (ch >= '1' && ch <= '8') {
+        cols += Number(ch);
+      } else if (ch in counts) {
+        if ((r === 0 || r === 7) && (ch === 'P' || ch === 'p')) return false;
+        counts[ch]++;
+        if (ch === ch.toUpperCase()) wTotal++;
+        else bTotal++;
+        cols++;
+      } else {
+        return false;
+      }
+    }
+    if (cols !== 8) return false;
+  }
+
+  if (counts.K !== 1 || counts.k !== 1) return false;
+  if (wTotal > 16 || bTotal > 16) return false;
+  if (counts.P > 8 || counts.p > 8) return false;
+
+  // Orçamento de promoções: peças extras não podem exceder peões ausentes
+  const wExtra =
+    Math.max(0, counts.Q - 1) +
+    Math.max(0, counts.R - 2) +
+    Math.max(0, counts.B - 2) +
+    Math.max(0, counts.N - 2);
+  const bExtra =
+    Math.max(0, counts.q - 1) +
+    Math.max(0, counts.r - 2) +
+    Math.max(0, counts.b - 2) +
+    Math.max(0, counts.n - 2);
+
+  if (wExtra > 8 - counts.P || bExtra > 8 - counts.p) return false;
+  return true;
+}
+
+/**
+ * Cliente UCI blindado para Stockfish 19 WASM em Web Worker.
+ * - Valida FEN antes de enviar (evita crash ExitStatus/Uncaught k)
+ * - Nunca envia ucinewgame/position durante busca ativa (enfileira via state machine)
+ * - Auto-recuperação: reinicia o Worker automaticamente se houver erro ou watchdog timeout
  */
 export class StockfishClient {
   constructor(workerUrl = 'engine/stockfish-19-lite-single.js') {
@@ -11,9 +65,12 @@ export class StockfishClient {
     this.searchId = 0;
     this.activeJob = null;
     this.pendingJob = null;
+    this.pendingNewGame = false;
     this.currentLines = new Map();
     this.searchStartMs = 0;
     this.lastEmitMs = 0;
+    this.watchdogTimer = null;
+    this.restartCount = 0;
 
     this.onReady = null;
     this.onError = null;
@@ -36,15 +93,51 @@ export class StockfishClient {
 
     this.worker.onmessage = (event) => this._handleMessage(String(event.data || ''));
     this.worker.onerror = (err) => {
-      if (this.onError) this.onError(err);
+      console.warn('Stockfish Worker reiniciando após erro:', err?.message || err);
+      this._recoverWorker();
     };
 
     this._send('uci');
-    this._send('setoption name Hash value 64');
+    this._send('setoption name Hash value 32');
     this._send('setoption name Move Overhead value 10');
     this._send('isready');
 
     return this.waitReady();
+  }
+
+  _recoverWorker() {
+    this._clearWatchdog();
+    const jobToRetry = this.pendingJob || this.activeJob;
+
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // ignore
+      }
+      this.worker = null;
+    }
+
+    this.state = 'uninitialized';
+    this.activeJob = null;
+    this.pendingNewGame = false;
+    this.currentLines.clear();
+    this.restartCount++;
+
+    if (this.restartCount > 5) {
+      if (this.onError) this.onError(new Error('Falha repetida ao reiniciar o Stockfish WASM.'));
+      return;
+    }
+
+    if (jobToRetry) {
+      this.pendingJob = jobToRetry;
+    }
+
+    setTimeout(() => {
+      this.init().catch((err) => {
+        if (this.onError) this.onError(err);
+      });
+    }, 120);
   }
 
   waitReady() {
@@ -62,11 +155,42 @@ export class StockfishClient {
     }
   }
 
-  newGame() {
-    this.stop();
-    if (this.worker && this.state !== 'booting') {
-      this._send('ucinewgame');
+  _clearWatchdog() {
+    if (this.watchdogTimer) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
+  }
+
+  _armWatchdog(timeoutMs) {
+    this._clearWatchdog();
+    this.watchdogTimer = setTimeout(() => {
+      if (this.state === 'searching' || this.state === 'stopping' || this.state === 'configuring') {
+        console.warn('Watchdog acionado no Stockfish — reiniciando Worker...');
+        this._recoverWorker();
+      }
+    }, timeoutMs);
+  }
+
+  newGame() {
+    this.pendingNewGame = true;
+    this.pendingJob = null;
+    if (this.state === 'searching') {
+      this.state = 'stopping';
+      this._send('stop');
+      this._armWatchdog(3000);
+    } else if (this.state === 'idle') {
+      this._flushNewGameIfIdle();
+    }
+  }
+
+  _flushNewGameIfIdle() {
+    if (!this.pendingNewGame || this.state !== 'idle') return;
+    this.pendingNewGame = false;
+    this.state = 'configuring';
+    this._send('ucinewgame');
+    this._send('isready');
+    this._armWatchdog(4000);
   }
 
   stop() {
@@ -74,12 +198,18 @@ export class StockfishClient {
     if (this.state === 'searching') {
       this.state = 'stopping';
       this._send('stop');
+      this._armWatchdog(3000);
     } else if (this.state === 'configuring') {
       this.activeJob = null;
     }
   }
 
-  analyze(fen, { movetime = 1200, depth = 16, multiPV = 1 } = {}) {
+  analyze(fen, { movetime = 1100, depth = 15, multiPV = 3 } = {}) {
+    if (!isStockfishSafeFen(fen)) {
+      console.warn('FEN bloqueado antes do Stockfish (posição ilegal):', fen);
+      return 0;
+    }
+
     const reqId = ++this.searchId;
     const parts = fen.split(' ');
     const turn = parts[1] === 'b' ? 'b' : 'w';
@@ -89,8 +219,8 @@ export class StockfishClient {
       reqId,
       fen,
       turn,
-      movetime: Math.max(150, Number(movetime) || 1200),
-      depth: Math.max(1, Number(depth) || 16),
+      movetime: Math.max(150, Number(movetime) || 1100),
+      depth: Math.max(1, Number(depth) || 15),
       multiPV: pvCount,
     };
 
@@ -104,13 +234,19 @@ export class StockfishClient {
     } else if (this.state === 'searching') {
       this.state = 'stopping';
       this._send('stop');
+      this._armWatchdog(3000);
     }
     return reqId;
   }
 
   _configureNextJob() {
     if (!this.pendingJob) {
-      this.state = 'idle';
+      if (this.pendingNewGame) {
+        this._flushNewGameIfIdle();
+      } else {
+        this.state = 'idle';
+        this._clearWatchdog();
+      }
       return;
     }
 
@@ -119,19 +255,27 @@ export class StockfishClient {
     this.currentLines.clear();
     this.state = 'configuring';
 
+    if (this.pendingNewGame) {
+      this.pendingNewGame = false;
+      this._send('ucinewgame');
+    }
+
     this._send(`setoption name MultiPV value ${this.activeJob.multiPV}`);
     this._send('isready');
+    this._armWatchdog(4000);
   }
 
   _startActiveJob() {
     if (!this.activeJob) {
       this.state = 'idle';
+      this._clearWatchdog();
       return;
     }
 
     this.state = 'searching';
     this.searchStartMs = performance.now();
     this.lastEmitMs = 0;
+    this._armWatchdog(this.activeJob.movetime + 5000);
 
     this._send(`position fen ${this.activeJob.fen}`);
     this._send(`go depth ${this.activeJob.depth} movetime ${this.activeJob.movetime}`);
@@ -141,6 +285,9 @@ export class StockfishClient {
     if (!line) return;
 
     if (line === 'readyok') {
+      this._clearWatchdog();
+      this.restartCount = 0;
+
       if (this.state === 'booting') {
         this.state = 'idle';
         while (this._readyResolvers.length) {
@@ -149,6 +296,8 @@ export class StockfishClient {
         if (this.onReady) this.onReady();
         if (this.pendingJob) {
           this._configureNextJob();
+        } else if (this.pendingNewGame) {
+          this._flushNewGameIfIdle();
         }
         return;
       }
@@ -181,6 +330,7 @@ export class StockfishClient {
     }
 
     if (line.startsWith('bestmove ')) {
+      this._clearWatchdog();
       const match = line.match(/^bestmove\s+(\S+)/);
       const bestMoveUci = match ? match[1] : null;
       const wasStopping = this.state === 'stopping';
@@ -189,6 +339,12 @@ export class StockfishClient {
 
       if (this.pendingJob) {
         this._configureNextJob();
+        return;
+      }
+
+      if (this.pendingNewGame) {
+        this.state = 'idle';
+        this._flushNewGameIfIdle();
         return;
       }
 

@@ -141,6 +141,9 @@ export class BoardVision {
     if (forcedRect) {
       this.rect = forcedRect;
       this.calibrationStep = 0;
+    } else if (this.rect) {
+      this.rect = this._trimDarkMargins(this.rect);
+      this._saveRect();
     }
 
     this.scanCount = 0;
@@ -273,7 +276,7 @@ export class BoardVision {
           return;
         }
 
-        this.rect = { x1, y1, x2, y2 };
+        this.rect = this._trimDarkMargins({ x1, y1, x2, y2 });
         this.calibrationStep = 0;
         this.tempCorner1 = null;
         this.hoverPoint = null;
@@ -283,6 +286,78 @@ export class BoardVision {
         this.scanNow();
       }
     });
+  }
+
+  /**
+   * Remove automaticamente pequenas bordas escuras (ex.: faixa lateral com números 1-8
+   * do Chess.com) caso o clique dos 2 cantos tenha passado um pouco para fora do tabuleiro.
+   */
+  _trimDarkMargins(rect) {
+    const vw = this.video.videoWidth;
+    const vh = this.video.videoHeight;
+    if (!vw || !vh) return rect;
+
+    const sx = Math.round(rect.x1 * vw);
+    const sy = Math.round(rect.y1 * vh);
+    const sw = Math.max(64, Math.round((rect.x2 - rect.x1) * vw));
+    const sh = Math.max(64, Math.round((rect.y2 - rect.y1) * vh));
+
+    const tmp = document.createElement('canvas');
+    tmp.width = sw;
+    tmp.height = sh;
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
+    tctx.drawImage(this.video, sx, sy, sw, sh, 0, 0, sw, sh);
+    const data = tctx.getImageData(0, 0, sw, sh).data;
+
+    const maxTrimX = Math.floor(sw * 0.08);
+    const maxTrimY = Math.floor(sh * 0.08);
+
+    const colMeanLuma = (x) => {
+      let sum = 0;
+      let cnt = 0;
+      // Amostra a faixa central (fileiras 3..6 costumam ter casas vazias e não peças)
+      const y0 = Math.floor(sh * 0.28);
+      const y1 = Math.floor(sh * 0.72);
+      for (let y = y0; y < y1; y += 2) {
+        const idx = (y * sw + x) * 4;
+        sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        cnt++;
+      }
+      return cnt ? sum / cnt : 255;
+    };
+
+    const rowMeanLuma = (y) => {
+      let sum = 0;
+      let cnt = 0;
+      const x0 = Math.floor(sw * 0.28);
+      const x1 = Math.floor(sw * 0.72);
+      for (let x = x0; x < x1; x += 2) {
+        const idx = (y * sw + x) * 4;
+        sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        cnt++;
+      }
+      return cnt ? sum / cnt : 255;
+    };
+
+    let left = 0;
+    while (left < maxTrimX && colMeanLuma(left) < 75) left++;
+    let right = sw - 1;
+    while (sw - 1 - right < maxTrimX && colMeanLuma(right) < 75) right--;
+    let top = 0;
+    while (top < maxTrimY && rowMeanLuma(top) < 75) top++;
+    let bottom = sh - 1;
+    while (sh - 1 - bottom < maxTrimY && rowMeanLuma(bottom) < 75) bottom--;
+
+    if (right - left < sw * 0.7 || bottom - top < sh * 0.7) {
+      return rect;
+    }
+
+    return {
+      x1: (sx + left) / vw,
+      y1: (sy + top) / vh,
+      x2: (sx + right + 1) / vw,
+      y2: (sy + bottom + 1) / vh,
+    };
   }
 
   _startPreviewLoop() {
