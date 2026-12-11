@@ -142,7 +142,7 @@ export class BoardVision {
       this.rect = forcedRect;
       this.calibrationStep = 0;
     } else if (this.rect) {
-      this.rect = this._trimDarkMargins(this.rect);
+      this.rect = this._autoAlignRect(this.rect);
       this._saveRect();
     }
 
@@ -276,16 +276,150 @@ export class BoardVision {
           return;
         }
 
-        this.rect = this._trimDarkMargins({ x1, y1, x2, y2 });
+        this.rect = this._autoAlignRect({ x1, y1, x2, y2 });
         this.calibrationStep = 0;
         this.tempCorner1 = null;
         this.hoverPoint = null;
         this._saveRect();
-        this._emitStatus('Tabuleiro calibrado! Lendo peças em tempo real.');
+        this._emitStatus('Tabuleiro calibrado e auto-alinhado às linhas 8x8!');
         if (this.onCalibrationChange) this.onCalibrationChange(this.rect, 0);
         this.scanNow();
       }
     });
+  }
+
+  autoAlignNow() {
+    if (!this.isCapturing() || !this.rect) return false;
+    this.rect = this._autoAlignRect(this.rect);
+    this._saveRect();
+    this._emitStatus('Grade alinhada automaticamente às bordas das 64 casas!');
+    this.scanNow();
+    return true;
+  }
+
+  /**
+   * 1) Remove margens escuras externas (ex.: faixa lateral 1-8 do Chess.com).
+   * 2) Encaixa as 7 linhas internas verticais e 7 horizontais exatamente nas divisas
+   *    entre casas claras e escuras do tabuleiro 8x8 (precisão de ±1px).
+   */
+  _autoAlignRect(rect) {
+    const trimmed = this._trimDarkMargins(rect);
+    const vw = this.video.videoWidth;
+    const vh = this.video.videoHeight;
+    if (!vw || !vh) return trimmed;
+
+    const tx = Math.round(trimmed.x1 * vw);
+    const ty = Math.round(trimmed.y1 * vh);
+    const tw = Math.max(64, Math.round((trimmed.x2 - trimmed.x1) * vw));
+    const th = Math.max(64, Math.round((trimmed.y2 - trimmed.y1) * vh));
+
+    const pad = Math.min(18, Math.max(8, Math.round(Math.min(tw, th) * 0.035)));
+    const wx = Math.max(0, tx - pad);
+    const wy = Math.max(0, ty - pad);
+    const ww = Math.min(vw - wx, tw + 2 * pad);
+    const wh = Math.min(vh - wy, th + 2 * pad);
+    if (ww < 64 || wh < 64) return trimmed;
+
+    const tmp = document.createElement('canvas');
+    tmp.width = ww;
+    tmp.height = wh;
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
+    tctx.drawImage(this.video, wx, wy, ww, wh, 0, 0, ww, wh);
+    const data = tctx.getImageData(0, 0, ww, wh).data;
+
+    const gx = new Float32Array(ww);
+    const gy = new Float32Array(wh);
+
+    for (let x = 1; x < ww - 1; x++) {
+      let sum = 0;
+      for (let y = 4; y < wh - 4; y += 3) {
+        const i1 = (y * ww + (x - 1)) * 4;
+        const i2 = (y * ww + (x + 1)) * 4;
+        const d =
+          Math.abs(data[i2] - data[i1]) +
+          Math.abs(data[i2 + 1] - data[i1 + 1]) +
+          Math.abs(data[i2 + 2] - data[i1 + 2]);
+        sum += d > 120 ? 120 : d;
+      }
+      gx[x] = sum;
+    }
+
+    for (let y = 1; y < wh - 1; y++) {
+      let sum = 0;
+      for (let x = 4; x < ww - 4; x += 3) {
+        const i1 = ((y - 1) * ww + x) * 4;
+        const i2 = ((y + 1) * ww + x) * 4;
+        const d =
+          Math.abs(data[i2] - data[i1]) +
+          Math.abs(data[i2 + 1] - data[i1 + 1]) +
+          Math.abs(data[i2 + 2] - data[i1 + 2]);
+        sum += d > 120 ? 120 : d;
+      }
+      gy[y] = sum;
+    }
+
+    const initX0 = tx - wx;
+    const initX1 = initX0 + tw;
+    let bestXScore = -1;
+    let bestX0 = initX0;
+    let bestX1 = initX1;
+
+    const x0Min = Math.max(2, initX0 - pad + 2);
+    const x0Max = Math.min(ww - 32, initX0 + pad - 2);
+    const x1Min = Math.max(32, initX1 - pad + 2);
+    const x1Max = Math.min(ww - 2, initX1 + pad - 2);
+
+    for (let x0 = x0Min; x0 <= x0Max; x0++) {
+      for (let x1 = x1Min; x1 <= x1Max; x1++) {
+        const span = x1 - x0;
+        if (span < tw * 0.9 || span > tw * 1.1) continue;
+        let sc = 0;
+        for (let k = 1; k <= 7; k++) {
+          const pos = Math.round(x0 + (span * k) / 8);
+          sc += gx[pos] + 0.4 * gx[pos - 1] + 0.4 * gx[pos + 1];
+        }
+        if (sc > bestXScore) {
+          bestXScore = sc;
+          bestX0 = x0;
+          bestX1 = x1;
+        }
+      }
+    }
+
+    const initY0 = ty - wy;
+    const initY1 = initY0 + th;
+    let bestYScore = -1;
+    let bestY0 = initY0;
+    let bestY1 = initY1;
+
+    const y0Min = Math.max(2, initY0 - pad + 2);
+    const y0Max = Math.min(wh - 32, initY0 + pad - 2);
+    const y1Min = Math.max(32, initY1 - pad + 2);
+    const y1Max = Math.min(wh - 2, initY1 + pad - 2);
+
+    for (let y0 = y0Min; y0 <= y0Max; y0++) {
+      for (let y1 = y1Min; y1 <= y1Max; y1++) {
+        const span = y1 - y0;
+        if (span < th * 0.9 || span > th * 1.1) continue;
+        let sc = 0;
+        for (let k = 1; k <= 7; k++) {
+          const pos = Math.round(y0 + (span * k) / 8);
+          sc += gy[pos] + 0.4 * gy[pos - 1] + 0.4 * gy[pos + 1];
+        }
+        if (sc > bestYScore) {
+          bestYScore = sc;
+          bestY0 = y0;
+          bestY1 = y1;
+        }
+      }
+    }
+
+    return {
+      x1: (wx + bestX0) / vw,
+      y1: (wy + bestY0) / vh,
+      x2: (wx + bestX1) / vw,
+      y2: (wy + bestY1) / vh,
+    };
   }
 
   /**

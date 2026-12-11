@@ -153,6 +153,7 @@ class ChessAgentApp {
       startCaptureBtn: document.getElementById('btn-start-capture'),
       stopCaptureBtn: document.getElementById('btn-stop-capture'),
       calibrateBtn: document.getElementById('btn-calibrate'),
+      autoAlignBtn: document.getElementById('btn-auto-align'),
       learnPiecesBtn: document.getElementById('btn-learn-pieces'),
       captureResetBtn: document.getElementById('btn-capture-reset'),
       nudgeBtns: document.querySelectorAll('[data-nudge]'),
@@ -195,7 +196,9 @@ class ChessAgentApp {
       onFrameClassified: (payload) => this._handleClassifiedFrame(payload),
       onStatusChange: (msg, isWarn) => this._setCaptureStatus(msg, isWarn),
       onCalibrationChange: (rect, step) => {
-        this.el.learnPiecesBtn.disabled = !(rect && step === 0);
+        const ready = Boolean(rect && step === 0);
+        this.el.learnPiecesBtn.disabled = !ready;
+        this.el.autoAlignBtn.disabled = !ready;
       },
       onStreamEnded: () => {
         this._updateCaptureUiState(false);
@@ -305,6 +308,12 @@ class ChessAgentApp {
       }
     });
 
+    this.el.autoAlignBtn.addEventListener('click', () => {
+      if (this.vision.isCapturing() && this.vision.rect) {
+        this.vision.autoAlignNow();
+      }
+    });
+
     this.el.learnPiecesBtn.addEventListener('click', () => {
       try {
         this.vision.learnPiecesFromCurrentScreen();
@@ -336,18 +345,9 @@ class ChessAgentApp {
    * Processa a leitura direta das 64 casas vinda do PieceRecognizer (<5ms).
    * Identifica cada peça, de quem é o turno, de onde veio e para onde foi.
    */
-  _handleClassifiedFrame({ placement, pieceCount, avgConfidence, scanMs, scanCount, timestamp }) {
+  _handleClassifiedFrame({ placement, squareScores, pieceCount, avgConfidence, scanMs, scanCount, timestamp }) {
     const timeStr = timestamp.toLocaleTimeString('pt-BR', { hour12: false });
     const currentPlacement = this.chess.fen().split(' ')[0];
-
-    if (!isValidPlacement(placement) || avgConfidence < 0.58) {
-      this.pendingDirectPlacement = null;
-      this._setCaptureStatus(
-        `Leitura #${scanCount} (${timeStr} • ${scanMs.toFixed(0)}ms): ajuste a grade verde sobre o tabuleiro (peças lidas: ${pieceCount}, conf: ${Math.round(avgConfidence * 100)}%).`,
-        true
-      );
-      return;
-    }
 
     // Tabuleiro igual ao estado atual
     if (placement === currentPlacement) {
@@ -375,42 +375,48 @@ class ChessAgentApp {
       return;
     }
 
-    // 2) Tenta casar exatamente com 1 lance legal a partir da posição atual
+    // 2) Casamento exato com 1 lance legal a partir da posição atual
     const onePly = this._findMatchingLegalMove(this.chess, placement);
     if (onePly) {
-      this.pendingDirectPlacement = null;
-      const res = this.chess.move(onePly);
-      this.lastMove = { from: res.from, to: res.to };
-      this.latestAnalysis = null;
-      const piecePt = PIECE_NAMES_PT[res.piece] || 'Peça';
-      const who = res.color === 'w' ? 'Brancas' : 'Pretas';
-      this.lastDetectedText = `${who}: ${toPortugueseSan(res.san)} (${res.from}→${res.to})`;
-      this._setCaptureStatus(
-        `${who} jogaram ${piecePt} ${res.from} → ${res.to} (${toPortugueseSan(res.san)}) • ${scanMs.toFixed(1)}ms`
-      );
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
+      this._commitDetectedMoveList([onePly], scanMs);
       return;
     }
 
-    // 3) Tenta casar com 2 lances legais seguidos (você jogou + bot respondeu rápido)
+    // 3) Casamento exato com 2 lances legais seguidos (você jogou + bot respondeu rápido)
     const twoPly = this._findMatchingTwoPly(this.chess, placement);
     if (twoPly) {
-      this.pendingDirectPlacement = null;
-      const r1 = this.chess.move(twoPly[0]);
-      const r2 = this.chess.move(twoPly[1]);
-      this.lastMove = { from: r2.from, to: r2.to };
-      this.latestAnalysis = null;
-      this.lastDetectedText = `${toPortugueseSan(r1.san)}, ${toPortugueseSan(r2.san)} (${r2.from}→${r2.to})`;
-      this._setCaptureStatus(
-        `2 lances lidos: ${toPortugueseSan(r1.san)} e ${toPortugueseSan(r2.san)} • ${scanMs.toFixed(1)}ms`
-      );
-      this._refreshAll();
-      this._triggerAnalysisIfNeeded();
+      this._commitDetectedMoveList(twoPly, scanMs);
       return;
     }
 
-    // 4) Posição nova (meio de jogo ou resync): confirma em 2 frames iguais para evitar meio de animação
+    // 4) Casamento probabilístico de 1 lance legal usando squareScores:
+    // Impede que 1 peça borrada ou em destaque amarelo (ex.: Bispo em c3 lido como Peão)
+    // quebre a legalidade do jogo ou esconda um xeque!
+    if (squareScores) {
+      const prob1 = this._findBestLegalMoveByScores(this.chess, squareScores);
+      if (prob1) {
+        this._commitDetectedMoveList([prob1], scanMs);
+        return;
+      }
+
+      const prob2 = this._findBestTwoPlyByScores(this.chess, squareScores);
+      if (prob2) {
+        this._commitDetectedMoveList(prob2, scanMs);
+        return;
+      }
+    }
+
+    // 5) Se não casou com nenhum lance legal, valida estritamente o FEN antes de sincronizar meio de jogo
+    if (!isValidPlacement(placement) || avgConfidence < 0.62) {
+      this.pendingDirectPlacement = null;
+      this._setCaptureStatus(
+        `Leitura #${scanCount} (${timeStr} • ${scanMs.toFixed(0)}ms): aguarde ou clique em Auto-Alinhar (peças: ${pieceCount}, conf: ${Math.round(avgConfidence * 100)}%).`,
+        true
+      );
+      return;
+    }
+
+    // Confirma em 2 frames iguais para evitar meio de animação
     if (this.pendingDirectPlacement !== placement) {
       this.pendingDirectPlacement = placement;
       return;
@@ -445,6 +451,168 @@ class ChessAgentApp {
       this._refreshAll();
       this._triggerAnalysisIfNeeded();
     }
+  }
+
+  _commitDetectedMoveList(moves, scanMs) {
+    this.pendingDirectPlacement = null;
+    const applied = [];
+    for (const m of moves) {
+      const res = this.chess.move(m);
+      if (!res) break;
+      this.lastMove = { from: res.from, to: res.to };
+      applied.push(res);
+    }
+    if (!applied.length) return;
+
+    this.latestAnalysis = null;
+    if (applied.length === 1) {
+      const res = applied[0];
+      const piecePt = PIECE_NAMES_PT[res.piece] || 'Peça';
+      const who = res.color === 'w' ? 'Brancas' : 'Pretas';
+      this.lastDetectedText = `${who}: ${toPortugueseSan(res.san)} (${res.from}→${res.to})`;
+      this._setCaptureStatus(
+        `${who} jogaram ${piecePt} ${res.from} → ${res.to} (${toPortugueseSan(res.san)}) • ${scanMs.toFixed(1)}ms`
+      );
+    } else {
+      const r1 = applied[0];
+      const r2 = applied[1];
+      this.lastDetectedText = `${toPortugueseSan(r1.san)}, ${toPortugueseSan(r2.san)} (${r2.from}→${r2.to})`;
+      this._setCaptureStatus(
+        `2 lances lidos: ${toPortugueseSan(r1.san)} e ${toPortugueseSan(r2.san)} • ${scanMs.toFixed(1)}ms`
+      );
+    }
+    this._refreshAll();
+    this._triggerAnalysisIfNeeded();
+  }
+
+  _scoreBoardAgainstObservation(curCells, nextCells, squareScores) {
+    let changedCount = 0;
+    let changedFit = 0;
+    let unchangedTotal = 0;
+    let unchangedAgree = 0;
+    let occMismatch = 0;
+
+    for (let i = 0; i < 64; i++) {
+      const expected = nextCells[i];
+      const obs = squareScores[i];
+      const isChanged = expected !== curCells[i];
+
+      if (isChanged) {
+        changedCount++;
+        if (expected === '') {
+          if (!obs.isEmpty) return -1;
+          changedFit += 1.0;
+        } else {
+          if (obs.isEmpty || !obs.scores) return -1;
+          const sc = obs.scores[expected] ?? -1;
+          if (sc < 0.50) return -1;
+          changedFit += sc;
+        }
+      } else {
+        unchangedTotal++;
+        if (expected === '') {
+          if (obs.isEmpty) unchangedAgree++;
+          else occMismatch++;
+        } else {
+          if (obs.isEmpty) {
+            occMismatch++;
+          } else if (obs.bestKey === expected || (obs.scores && obs.scores[expected] >= 0.58)) {
+            unchangedAgree++;
+          }
+        }
+      }
+    }
+
+    if (changedCount === 0) return -1;
+    // Tolera no máximo 1 divergência de ocupação e 2 casas incertas no restante do tabuleiro
+    if (occMismatch > 1 || unchangedAgree < unchangedTotal - 2) return -1;
+
+    return changedFit / changedCount + 0.08 * (unchangedAgree / Math.max(1, unchangedTotal)) - 0.15 * occMismatch;
+  }
+
+  _findBestLegalMoveByScores(chess, squareScores) {
+    const curCells = expandPlacement(chess.fen().split(' ')[0]);
+    if (!curCells) return null;
+
+    const moves = chess.moves({ verbose: true });
+    const clone = new Chess(chess.fen());
+    let bestMove = null;
+    let bestScore = -1;
+    let secondScore = -1;
+
+    for (const m of moves) {
+      // Filtro rápido: casa de origem do lance precisa estar vazia na imagem
+      const fromIdx = (8 - Number(m.from[1])) * 8 + FILES.indexOf(m.from[0]);
+      if (!squareScores[fromIdx].isEmpty) continue;
+
+      clone.move(m);
+      const nextCells = expandPlacement(clone.fen().split(' ')[0]);
+      const sc = this._scoreBoardAgainstObservation(curCells, nextCells, squareScores);
+      clone.undo();
+
+      if (sc > bestScore) {
+        secondScore = bestScore;
+        bestScore = sc;
+        bestMove = m;
+      } else if (sc > secondScore) {
+        secondScore = sc;
+      }
+    }
+
+    if (bestMove && bestScore >= 0.72 && (secondScore < 0 || bestScore - secondScore >= 0.08)) {
+      return bestMove;
+    }
+    return null;
+  }
+
+  _findBestTwoPlyByScores(chess, squareScores) {
+    const curCells = expandPlacement(chess.fen().split(' ')[0]);
+    if (!curCells) return null;
+
+    // Só procura 2 lances se houver 2..4 casas ocupadas que ficaram vazias
+    let emptiedCount = 0;
+    for (let i = 0; i < 64; i++) {
+      if (curCells[i] !== '' && squareScores[i].isEmpty) emptiedCount++;
+    }
+    if (emptiedCount < 1 || emptiedCount > 4) return null;
+
+    const firstMoves = chess.moves({ verbose: true }).filter((m) => {
+      const fromIdx = (8 - Number(m.from[1])) * 8 + FILES.indexOf(m.from[0]);
+      return squareScores[fromIdx].isEmpty || squareScores[fromIdx].bestKey !== curCells[fromIdx];
+    });
+
+    const clone = new Chess(chess.fen());
+    let bestPair = null;
+    let bestScore = -1;
+    let secondScore = -1;
+
+    for (const m1 of firstMoves) {
+      clone.move(m1);
+      const secondMoves = clone.moves({ verbose: true });
+      for (const m2 of secondMoves) {
+        const to2Idx = (8 - Number(m2.to[1])) * 8 + FILES.indexOf(m2.to[0]);
+        if (squareScores[to2Idx].isEmpty) continue;
+
+        clone.move(m2);
+        const nextCells = expandPlacement(clone.fen().split(' ')[0]);
+        const sc = this._scoreBoardAgainstObservation(curCells, nextCells, squareScores);
+        clone.undo();
+
+        if (sc > bestScore) {
+          secondScore = bestScore;
+          bestScore = sc;
+          bestPair = [m1, m2];
+        } else if (sc > secondScore) {
+          secondScore = sc;
+        }
+      }
+      clone.undo();
+    }
+
+    if (bestPair && bestScore >= 0.74 && (secondScore < 0 || bestScore - secondScore >= 0.08)) {
+      return bestPair;
+    }
+    return null;
   }
 
   _findMatchingLegalMove(chess, targetPlacement) {
@@ -549,7 +717,9 @@ class ChessAgentApp {
     this.el.startCaptureBtn.disabled = active;
     this.el.stopCaptureBtn.disabled = !active;
     this.el.calibrateBtn.disabled = !active;
-    this.el.learnPiecesBtn.disabled = !(active && this.vision.rect);
+    const ready = Boolean(active && this.vision.rect);
+    this.el.autoAlignBtn.disabled = !ready;
+    this.el.learnPiecesBtn.disabled = !ready;
   }
 
   _setCaptureStatus(msg, isWarn = false) {

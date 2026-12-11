@@ -2,12 +2,22 @@ import { DEFAULT_PIECE_TEMPLATES } from './piece-templates.js';
 
 const STORAGE_KEY = 'agente_xadrez_custom_templates_v1';
 const PIECE_KEYS = ['K', 'Q', 'R', 'B', 'N', 'P', 'k', 'q', 'r', 'b', 'n', 'p'];
-const SHIFTS = [
+const BASE_SHIFTS = [
   [0, 0],
   [-1, 0],
   [1, 0],
   [0, -1],
   [0, 1],
+];
+const EXTRA_SHIFTS = [
+  [-1, -1],
+  [1, -1],
+  [-1, 1],
+  [1, 1],
+  [-2, 0],
+  [2, 0],
+  [0, -2],
+  [0, 2],
 ];
 
 const START_LAYOUT = [
@@ -59,8 +69,9 @@ function precomputeTemplates(raw) {
 }
 
 /**
- * Classificador local (<6ms para 64 casas) com subtração de fundo local e verificação
- * do núcleo central da casa (impede falsos positivos causados por números/bordas laterais).
+ * Classificador local (<8ms para 64 casas) com subtração de fundo local, verificação
+ * do núcleo central, tolerância de deslocamento até ±2px e matriz completa de scores
+ * das 12 peças por casa para casamento probabilístico com lances legais.
  */
 export class PieceRecognizer {
   constructor() {
@@ -178,63 +189,110 @@ export class PieceRecognizer {
     return 0.55 * cosFg + 0.45 * cosInk;
   }
 
+  _evaluateShifts(rgba, vr, vc, centerPatch, shifts, perPieceBest) {
+    for (let s = 0; s < shifts.length; s++) {
+      const dx = shifts[s][0];
+      const dy = shifts[s][1];
+      const patch = dx === 0 && dy === 0 ? centerPatch : this._extractPatch(rgba, vr, vc, dx, dy);
+      for (let k = 0; k < PIECE_KEYS.length; k++) {
+        const key = PIECE_KEYS[k];
+        const tpl = this.templates[key];
+        if (!tpl) continue;
+        const sc = this._scorePatchAgainstTemplate(patch, tpl);
+        if (sc > perPieceBest[key]) {
+          perPieceBest[key] = sc;
+        }
+      }
+    }
+  }
+
   /**
    * Classifica todas as 64 casas diretamente de um ImageData 160x160 do tabuleiro recortado.
+   * Retorna placement FEN + squareScores[64] indexado na ordem padrão a8..h1 (0..63).
    */
   classifyBoard(imageData160, flipped = false) {
     const rgba = imageData160.data;
-    const grid = [];
+    const boardChars = new Array(64);
+    const squareScores = new Array(64);
     let totalPieceConf = 0;
     let pieceCount = 0;
 
     for (let vr = 0; vr < 8; vr++) {
-      const row = [];
       for (let vc = 0; vc < 8; vc++) {
+        const boardR = flipped ? 7 - vr : vr;
+        const boardC = flipped ? 7 - vc : vc;
+        const boardIdx = boardR * 8 + boardC;
+
         const centerPatch = this._extractPatch(rgba, vr, vc, 0, 0);
 
-        // Peça real tem fgMean >= 0.30 e coreFgMean >= 0.35;
-        // casa vazia ou coordenada na borda ("6", "a"...) tem coreFgMean ~0.00-0.06.
         if (centerPatch.fgMean < 0.16 || centerPatch.coreFgMean < 0.14) {
-          row.push('1');
+          boardChars[boardIdx] = '1';
+          squareScores[boardIdx] = {
+            isEmpty: true,
+            bestKey: '1',
+            bestScore: 1,
+            scores: null,
+          };
           continue;
         }
 
-        const patches = [centerPatch];
-        for (let s = 1; s < SHIFTS.length; s++) {
-          patches.push(this._extractPatch(rgba, vr, vc, SHIFTS[s][0], SHIFTS[s][1]));
+        const perPieceBest = {};
+        for (let k = 0; k < PIECE_KEYS.length; k++) {
+          perPieceBest[PIECE_KEYS[k]] = -1;
         }
+
+        this._evaluateShifts(rgba, vr, vc, centerPatch, BASE_SHIFTS, perPieceBest);
 
         let bestKey = '1';
         let bestScore = -Infinity;
-
         for (let k = 0; k < PIECE_KEYS.length; k++) {
           const key = PIECE_KEYS[k];
-          const tpl = this.templates[key];
-          if (!tpl) continue;
+          if (perPieceBest[key] > bestScore) {
+            bestScore = perPieceBest[key];
+            bestKey = key;
+          }
+        }
 
-          for (let p = 0; p < patches.length; p++) {
-            const sc = this._scorePatchAgainstTemplate(patches[p], tpl);
-            if (sc > bestScore) {
-              bestScore = sc;
+        // Se a confiança inicial for abaixo de 0.85, amplia busca para ±2px (corrige pequenos desvios)
+        if (bestScore < 0.85) {
+          this._evaluateShifts(rgba, vr, vc, centerPatch, EXTRA_SHIFTS, perPieceBest);
+          for (let k = 0; k < PIECE_KEYS.length; k++) {
+            const key = PIECE_KEYS[k];
+            if (perPieceBest[key] > bestScore) {
+              bestScore = perPieceBest[key];
               bestKey = key;
             }
           }
         }
 
-        // Exige alta similaridade real (>= 0.62) para evitar peças fantasmas
         if (bestScore < 0.62) {
-          row.push('1');
+          boardChars[boardIdx] = '1';
+          squareScores[boardIdx] = {
+            isEmpty: true,
+            bestKey: '1',
+            bestScore: 0.7,
+            scores: perPieceBest,
+          };
         } else {
-          row.push(bestKey);
+          boardChars[boardIdx] = bestKey;
+          squareScores[boardIdx] = {
+            isEmpty: false,
+            bestKey,
+            bestScore,
+            scores: perPieceBest,
+          };
           totalPieceConf += bestScore;
           pieceCount++;
         }
       }
-      grid.push(row);
     }
 
-    let placement = grid
-      .map((r) => r.join(''))
+    const rows = [];
+    for (let r = 0; r < 8; r++) {
+      rows.push(boardChars.slice(r * 8, r * 8 + 8).join(''));
+    }
+
+    const placement = rows
       .join('/')
       .replace(/11111111/g, '8')
       .replace(/1111111/g, '7')
@@ -244,12 +302,9 @@ export class PieceRecognizer {
       .replace(/111/g, '3')
       .replace(/11/g, '2');
 
-    if (flipped) {
-      placement = placement.split('').reverse().join('');
-    }
-
     return {
       placement,
+      squareScores,
       pieceCount,
       avgConfidence: pieceCount > 0 ? totalPieceConf / pieceCount : 0,
     };
